@@ -7,7 +7,7 @@ IMPORTANT EVIDENCE BOUNDARY:
   `venue_extensions["simulated"] = True` so local paper state is NEVER mistaken for real broker I/O.
 - Resting `LIMIT` / `STOP_LIMIT` / `STOP_MARKET` orders remain `OrderLifecycleStatus.OPEN` until
   their price crosses/triggers against an explicitly seeded `TickerSnapshot` (`seed_ticker`), and
-  all XTS tick/lot/freeze/`orderUniqueIdentifier`/productType rules are enforced identically.
+  all XTS tick/lot/freeze/`orderUniqueIdentifier`/productType/DAY+IOC rules apply identically.
 """
 
 from __future__ import annotations
@@ -18,7 +18,11 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from bt_api_base.contracts.errors import ContractError, UnsupportedQuantityConversionError
+from bt_api_base.contracts.errors import (
+    CapabilityNotSupportedError,
+    ContractError,
+    UnsupportedQuantityConversionError,
+)
 from bt_api_base.contracts.models import (
     AmendOrderRequest,
     CancelOrderRequest,
@@ -32,6 +36,7 @@ from bt_api_base.contracts.models import (
     PositionSnapshot,
     QuantityUnit,
     TickerSnapshot,
+    TimeInForce,
 )
 from bt_api_base.contracts.plugins import RouteDescriptor
 from bt_api_base.contracts.write_safety import (
@@ -46,6 +51,7 @@ from bt_api_iifl.normalization import (
     ALLOWED_IIFL_QUANTITY_UNITS,
     derive_xts_order_unique_id,
     resolve_iifl_order_qty,
+    to_decimal,
     validate_iifl_quantity_unit,
 )
 
@@ -53,7 +59,10 @@ __all__ = [
     "ACTIVE_PAPER_STATUSES",
     "DEFAULT_PAPER_REF_PRICES_INR",
     "IiflPaperExecutionMixin",
+    "MAX_PAPER_HISTORY",
 ]
+
+MAX_PAPER_HISTORY = 10_000
 
 ACTIVE_PAPER_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
     {
@@ -93,6 +102,7 @@ class IiflPaperExecutionMixin:
     _paper_positions: dict[tuple[str, str], PositionSnapshot]
     _paper_seq: int
     _tickers: OrderedDict[str, TickerSnapshot]
+    _max_paper_history: int = MAX_PAPER_HISTORY
     canonical_symbol: Callable[[str], str]
     get_instrument_spec: Callable[[str], InstrumentSpec]
     _emit_event: Callable[..., None]
@@ -128,6 +138,29 @@ class IiflPaperExecutionMixin:
         bal["locked"] -= release
         bal["free"] += release
 
+    def _prune_paper_history_locked(self) -> None:
+        cap = max(16, int(getattr(self, "_max_paper_history", MAX_PAPER_HISTORY)))
+        while len(self._paper_orders) > cap:
+            evict_oid = next(
+                (
+                    oid
+                    for oid, snap in self._paper_orders.items()
+                    if snap.status not in ACTIVE_PAPER_STATUSES
+                ),
+                None,
+            )
+            if evict_oid is None:
+                break
+            evicted = self._paper_orders.pop(evict_oid)
+            self._paper_locked_by_oid.pop(evict_oid, None)
+            if evicted.client_order_id:
+                coid_key = (evicted.account_id, evicted.client_order_id)
+                if self._paper_order_id_by_coid.get(coid_key) == evict_oid:
+                    self._paper_order_id_by_coid.pop(coid_key, None)
+
+        if len(self._paper_fills) > cap:
+            del self._paper_fills[: len(self._paper_fills) - cap]
+
     def _apply_paper_fill_locked(
         self,
         *,
@@ -141,16 +174,40 @@ class IiflPaperExecutionMixin:
         wire_fill_qty = self._to_wire_shares(order.symbol, fill_qty, order.quantity_unit)
         notional = (fill_price * wire_fill_qty).quantize(Decimal("0.01"))
 
+        prev_filled = order.filled_quantity
+        new_filled = prev_filled + fill_qty
+        is_complete = new_filled >= order.quantity
+
         if order.side == OrderSide.BUY:
-            locked_entry = self._paper_locked_by_oid.pop(order.order_id, None)
-            if locked_entry is not None:
-                _acct, reserved = locked_entry
-                bal["locked"] = max(Decimal("0"), bal["locked"] - reserved)
-                bal["free"] += reserved - notional
+            if is_complete:
+                locked_entry = self._paper_locked_by_oid.pop(order.order_id, None)
+                if locked_entry is not None:
+                    _acct, reserved = locked_entry
+                    release = min(bal["locked"], reserved)
+                    bal["locked"] -= release
+                    bal["free"] += release - notional
+                else:
+                    bal["free"] -= notional
             else:
-                bal["free"] -= notional
+                locked_entry = self._paper_locked_by_oid.get(order.order_id)
+                if locked_entry is not None:
+                    _acct, reserved = locked_entry
+                    rem_qty = max(Decimal("0"), order.quantity - new_filled)
+                    rem_wire = self._to_wire_shares(order.symbol, rem_qty, order.quantity_unit)
+                    ref_px = order.price or to_decimal(
+                        order.venue_extensions.get("stop_price"), str(fill_price)
+                    )
+                    new_lock = (ref_px * rem_wire).quantize(Decimal("0.01"))
+                    delta_lock = max(Decimal("0"), reserved - new_lock)
+                    release = min(bal["locked"], delta_lock)
+                    bal["locked"] -= release
+                    bal["free"] += release - notional
+                    self._paper_locked_by_oid[order.order_id] = (order.account_id, new_lock)
+                else:
+                    bal["free"] -= notional
         else:
-            self._release_paper_order_lock_locked(order.order_id)
+            if is_complete:
+                self._release_paper_order_lock_locked(order.order_id)
             bal["free"] += notional
 
         pos_key = (order.account_id, order.symbol)
@@ -165,9 +222,7 @@ class IiflPaperExecutionMixin:
                 existing_pos.quantity_unit,
             )
             signed_existing = (
-                existing_shares
-                if existing_pos.position_side != "SHORT"
-                else -existing_shares
+                existing_shares if existing_pos.position_side != "SHORT" else -existing_shares
             )
         delta = wire_fill_qty if order.side == OrderSide.BUY else -wire_fill_qty
         new_signed = signed_existing + delta
@@ -208,7 +263,21 @@ class IiflPaperExecutionMixin:
         else:
             self._paper_positions[pos_key] = pos_snap
 
-        filled_order = OrderSnapshot(
+        if (
+            prev_filled > Decimal("0")
+            and order.avg_fill_price is not None
+            and order.avg_fill_price > Decimal("0")
+        ):
+            eff_avg_fill = ((prev_filled * order.avg_fill_price) + (fill_qty * fill_price)) / (
+                new_filled
+            )
+        else:
+            eff_avg_fill = fill_price
+
+        new_status = (
+            OrderLifecycleStatus.FILLED if is_complete else OrderLifecycleStatus.PARTIALLY_FILLED
+        )
+        updated_order = OrderSnapshot(
             route=order.route,
             account_id=order.account_id,
             symbol=order.symbol,
@@ -216,12 +285,12 @@ class IiflPaperExecutionMixin:
             client_order_id=order.client_order_id,
             side=order.side,
             order_type=order.order_type,
-            status=OrderLifecycleStatus.FILLED,
+            status=new_status,
             quantity=order.quantity,
-            filled_quantity=fill_qty,
+            filled_quantity=new_filled,
             quantity_unit=order.quantity_unit,
             price=order.price,
-            avg_fill_price=fill_price,
+            avg_fill_price=eff_avg_fill,
             position_effect=order.position_effect,
             strategy_id=order.strategy_id,
             updated_at_utc=now_utc,
@@ -231,7 +300,7 @@ class IiflPaperExecutionMixin:
                 "simulated": True,
             },
         )
-        self._paper_orders[filled_order.order_id] = filled_order
+        self._paper_orders[updated_order.order_id] = updated_order
 
         fill_snap = FillSnapshot(
             route=self.descriptor.route_key,
@@ -255,7 +324,97 @@ class IiflPaperExecutionMixin:
             },
         )
         self._paper_fills.append(fill_snap)
-        return filled_order, fill_snap, pos_snap
+        self._prune_paper_history_locked()
+        return updated_order, fill_snap, pos_snap
+
+    def _try_execute_paper_order_locked(
+        self,
+        order: OrderSnapshot,
+        ticker: TickerSnapshot,
+        *,
+        now_utc: datetime | None = None,
+    ) -> tuple[OrderSnapshot, FillSnapshot | None]:
+        rem_qty = order.quantity - order.filled_quantity
+        if rem_qty <= Decimal("0") or order.status not in ACTIVE_PAPER_STATUSES:
+            return order, None
+
+        eff_now = now_utc or ticker.observed_at_utc
+        last_px = ticker.last_price
+        ask_px = ticker.ask_price or last_px
+        bid_px = ticker.bid_price or last_px
+        ref_trigger = last_px or (ask_px if order.side == OrderSide.BUY else bid_px)
+
+        stop_str = order.venue_extensions.get("stop_price")
+        stop_px = to_decimal(stop_str, "0") if stop_str else Decimal("0")
+        already_triggered = bool(order.venue_extensions.get("stop_triggered"))
+
+        if order.order_type == OrderType.STOP_MARKET:
+            if stop_px <= Decimal("0") or ref_trigger is None:
+                return order, None
+            triggered = already_triggered or (
+                ref_trigger >= stop_px if order.side == OrderSide.BUY else ref_trigger <= stop_px
+            )
+            exec_px = ask_px if order.side == OrderSide.BUY else bid_px
+            if triggered and exec_px is not None:
+                f_ord, f_fill, _ = self._apply_paper_fill_locked(
+                    order=order,
+                    fill_price=exec_px,
+                    fill_qty=rem_qty,
+                    now_utc=eff_now,
+                )
+                return f_ord, f_fill
+            return order, None
+
+        if order.order_type == OrderType.STOP_LIMIT and not already_triggered:
+            if stop_px <= Decimal("0") or ref_trigger is None:
+                return order, None
+            newly_triggered = (
+                ref_trigger >= stop_px
+                if order.side == OrderSide.BUY
+                else ref_trigger <= stop_px
+            )
+            if not newly_triggered:
+                return order, None
+            order = OrderSnapshot(
+                route=order.route,
+                account_id=order.account_id,
+                symbol=order.symbol,
+                order_id=order.order_id,
+                client_order_id=order.client_order_id,
+                side=order.side,
+                order_type=order.order_type,
+                status=order.status,
+                quantity=order.quantity,
+                filled_quantity=order.filled_quantity,
+                quantity_unit=order.quantity_unit,
+                price=order.price,
+                avg_fill_price=order.avg_fill_price,
+                position_effect=order.position_effect,
+                strategy_id=order.strategy_id,
+                updated_at_utc=eff_now,
+                venue_extensions={**dict(order.venue_extensions), "stop_triggered": True},
+            )
+            self._paper_orders[order.order_id] = order
+
+        if order.price is None:
+            return order, None
+        if order.side == OrderSide.BUY and ask_px is not None and order.price >= ask_px:
+            f_ord, f_fill, _ = self._apply_paper_fill_locked(
+                order=order,
+                fill_price=min(order.price, ask_px),
+                fill_qty=rem_qty,
+                now_utc=eff_now,
+            )
+            return f_ord, f_fill
+        if order.side == OrderSide.SELL and bid_px is not None and order.price <= bid_px:
+            f_ord, f_fill, _ = self._apply_paper_fill_locked(
+                order=order,
+                fill_price=max(order.price, bid_px),
+                fill_qty=rem_qty,
+                now_utc=eff_now,
+            )
+            return f_ord, f_fill
+        return order, None
 
     def _match_resting_paper_orders_locked(
         self,
@@ -263,70 +422,12 @@ class IiflPaperExecutionMixin:
         ticker: TickerSnapshot,
     ) -> list[tuple[str | None, object]]:
         events: list[tuple[str | None, object]] = []
-        now_utc = ticker.observed_at_utc
-        last_px = ticker.last_price
-        ask_px = ticker.ask_price or last_px
-        bid_px = ticker.bid_price or last_px
-
         for _oid, order in list(self._paper_orders.items()):
             if order.symbol != canon_symbol or order.status not in ACTIVE_PAPER_STATUSES:
                 continue
-            stop_str = order.venue_extensions.get("stop_price")
-            stop_px = Decimal(str(stop_str)) if stop_str else None
-            ref_trigger = last_px or (ask_px if order.side == OrderSide.BUY else bid_px)
-
-            if (
-                order.order_type == OrderType.STOP_MARKET
-                and stop_px is not None
-                and ref_trigger is not None
-            ):
-                triggered = (
-                    ref_trigger >= stop_px
-                    if order.side == OrderSide.BUY
-                    else ref_trigger <= stop_px
-                )
-                exec_px = ask_px if order.side == OrderSide.BUY else bid_px
-                if triggered and exec_px is not None:
-                    f_ord, f_fill, _ = self._apply_paper_fill_locked(
-                        order=order,
-                        fill_price=exec_px,
-                        fill_qty=order.quantity,
-                        now_utc=now_utc,
-                    )
-                    events.extend([(f_ord.strategy_id, f_ord), (f_fill.strategy_id, f_fill)])
-                continue
-
-            if (
-                order.order_type == OrderType.STOP_LIMIT
-                and stop_px is not None
-                and ref_trigger is not None
-            ):
-                triggered = (
-                    ref_trigger >= stop_px
-                    if order.side == OrderSide.BUY
-                    else ref_trigger <= stop_px
-                )
-                if not triggered:
-                    continue
-
-            if order.price is None:
-                continue
-            if order.side == OrderSide.BUY and ask_px is not None and order.price >= ask_px:
-                f_ord, f_fill, _ = self._apply_paper_fill_locked(
-                    order=order,
-                    fill_price=min(order.price, ask_px),
-                    fill_qty=order.quantity,
-                    now_utc=now_utc,
-                )
-                events.extend([(f_ord.strategy_id, f_ord), (f_fill.strategy_id, f_fill)])
-            elif order.side == OrderSide.SELL and bid_px is not None and order.price <= bid_px:
-                f_ord, f_fill, _ = self._apply_paper_fill_locked(
-                    order=order,
-                    fill_price=max(order.price, bid_px),
-                    fill_qty=order.quantity,
-                    now_utc=now_utc,
-                )
-                events.extend([(f_ord.strategy_id, f_ord), (f_fill.strategy_id, f_fill)])
+            updated, fill_ev = self._try_execute_paper_order_locked(order, ticker)
+            if fill_ev is not None:
+                events.extend([(updated.strategy_id, updated), (fill_ev.strategy_id, fill_ev)])
         return events
 
     def _paper_place_order(
@@ -335,6 +436,10 @@ class IiflPaperExecutionMixin:
         native_id: NativeOrderIdentity,
         request: OrderRequest,
     ) -> WriteOutcome:
+        if request.time_in_force == TimeInForce.FOK:
+            raise CapabilityNotSupportedError(
+                "[IIFL___STK] Official IIFL XTS timeInForce supports DAY and IOC only (no FOK)"
+            )
         ext = request.venue_extensions
         if request.post_only or request.order_type == OrderType.POST_ONLY:
             return WriteOutcome(
@@ -379,6 +484,10 @@ class IiflPaperExecutionMixin:
                 error_message=str(exc),
             )
 
+        stop_px = request.stop_price
+        if stop_px is None and ext.get("stop_price") is not None:
+            stop_px = to_decimal(ext.get("stop_price"), "0")
+
         if request.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
             request.price is None or request.price <= Decimal("0")
         ):
@@ -391,7 +500,7 @@ class IiflPaperExecutionMixin:
                 error_message=f"{request.order_type.value} order requires price > 0",
             )
         if request.order_type in {OrderType.STOP_MARKET, OrderType.STOP_LIMIT} and (
-            request.stop_price is None or request.stop_price <= Decimal("0")
+            stop_px is None or stop_px <= Decimal("0")
         ):
             return WriteOutcome(
                 status=WriteStatus.DEFINITE_REJECT,
@@ -410,7 +519,7 @@ class IiflPaperExecutionMixin:
                 error_code="e-request-0001",
                 error_message=f"Price {request.price} not aligned to TickSize {spec.tick_size}",
             )
-        if request.stop_price is not None and (request.stop_price % spec.tick_size) != Decimal("0"):
+        if stop_px is not None and (stop_px % spec.tick_size) != Decimal("0"):
             return WriteOutcome(
                 status=WriteStatus.DEFINITE_REJECT,
                 intent_id=grant.intent_id,
@@ -418,7 +527,7 @@ class IiflPaperExecutionMixin:
                 native_identity=native_id,
                 error_code="e-request-0001",
                 error_message=(
-                    f"Stop price {request.stop_price} not aligned to TickSize {spec.tick_size}"
+                    f"Stop price {stop_px} not aligned to TickSize {spec.tick_size}"
                 ),
             )
 
@@ -451,6 +560,12 @@ class IiflPaperExecutionMixin:
                     )
                 else:
                     est_px = Decimal(DEFAULT_PAPER_REF_PRICES_INR.get(canon, "100.00"))
+            elif est_px is None and request.order_type == OrderType.STOP_MARKET:
+                est_px = stop_px
+                if seeded_tk is not None and request.side == OrderSide.BUY:
+                    cand_ask = seeded_tk.ask_price or seeded_tk.last_price
+                    if cand_ask is not None and stop_px is not None:
+                        est_px = max(stop_px, cand_ask)
 
             required_lock: Decimal | None = None
             if request.side == OrderSide.BUY and est_px is not None:
@@ -474,15 +589,17 @@ class IiflPaperExecutionMixin:
                 bal["locked"] += required_lock
                 self._paper_locked_by_oid[oid] = (native_id.account_id, required_lock)
 
+            tif_str = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
             ext_out: dict[str, Any] = {
                 "exchange": "IIFL",
                 "product_type": prod,
+                "time_in_force": tif_str,
                 "execution_backend": "local_paper",
                 "simulated": True,
                 "order_unique_identifier": uniq_str,
             }
-            if request.stop_price is not None:
-                ext_out["stop_price"] = str(request.stop_price)
+            if stop_px is not None:
+                ext_out["stop_price"] = str(stop_px)
 
             snap = OrderSnapshot(
                 route=self.descriptor.route_key,
@@ -514,31 +631,37 @@ class IiflPaperExecutionMixin:
                     fill_qty=eff_qty,
                     now_utc=now_utc,
                 )
-            elif (
-                seeded_tk is not None
-                and request.order_type == OrderType.LIMIT
-                and request.price is not None
-            ):
-                ask_px = seeded_tk.ask_price or seeded_tk.last_price
-                bid_px = seeded_tk.bid_price or seeded_tk.last_price
-                if request.side == OrderSide.BUY and ask_px is not None and request.price >= ask_px:
-                    snap, fill_ev, _ = self._apply_paper_fill_locked(
-                        order=snap,
-                        fill_price=min(request.price, ask_px),
-                        fill_qty=eff_qty,
-                        now_utc=now_utc,
-                    )
-                elif (
-                    request.side == OrderSide.SELL
-                    and bid_px is not None
-                    and request.price <= bid_px
-                ):
-                    snap, fill_ev, _ = self._apply_paper_fill_locked(
-                        order=snap,
-                        fill_price=max(request.price, bid_px),
-                        fill_qty=eff_qty,
-                        now_utc=now_utc,
-                    )
+            elif seeded_tk is not None:
+                snap, fill_ev = self._try_execute_paper_order_locked(
+                    snap,
+                    seeded_tk,
+                    now_utc=now_utc,
+                )
+
+            if request.time_in_force == TimeInForce.IOC and snap.status in ACTIVE_PAPER_STATUSES:
+                self._release_paper_order_lock_locked(snap.order_id)
+                snap = OrderSnapshot(
+                    route=snap.route,
+                    account_id=snap.account_id,
+                    symbol=snap.symbol,
+                    order_id=snap.order_id,
+                    client_order_id=snap.client_order_id,
+                    side=snap.side,
+                    order_type=snap.order_type,
+                    status=OrderLifecycleStatus.EXPIRED,
+                    quantity=snap.quantity,
+                    filled_quantity=snap.filled_quantity,
+                    quantity_unit=snap.quantity_unit,
+                    price=snap.price,
+                    avg_fill_price=snap.avg_fill_price,
+                    position_effect=snap.position_effect,
+                    strategy_id=snap.strategy_id,
+                    updated_at_utc=now_utc,
+                    venue_extensions=dict(snap.venue_extensions),
+                )
+                self._paper_orders[snap.order_id] = snap
+
+            self._prune_paper_history_locked()
 
         if fill_ev is not None:
             self._emit_event(
@@ -604,6 +727,17 @@ class IiflPaperExecutionMixin:
             new_qty = (
                 request.new_quantity if request.new_quantity is not None else existing.quantity
             )
+            ext = request.venue_extensions
+            raw_new_stop = ext.get("new_stop_price")
+            new_stop_px = (
+                to_decimal(raw_new_stop, "0")
+                if raw_new_stop is not None
+                else (
+                    to_decimal(existing.venue_extensions.get("stop_price"), "0")
+                    if existing.venue_extensions.get("stop_price") is not None
+                    else None
+                )
+            )
             if new_qty <= Decimal("0") or new_qty != new_qty.to_integral_value():
                 return WriteOutcome(
                     status=WriteStatus.DEFINITE_REJECT,
@@ -623,6 +757,17 @@ class IiflPaperExecutionMixin:
                     native_identity=native_id,
                     error_code="e-request-0001",
                     error_message=f"Amended {existing.order_type.value} price must be > 0",
+                )
+            if existing.order_type in {OrderType.STOP_MARKET, OrderType.STOP_LIMIT} and (
+                new_stop_px is None or new_stop_px <= Decimal("0")
+            ):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="e-request-0001",
+                    error_message=f"Amended {existing.order_type.value} stop_price must be > 0",
                 )
 
             spec = self.get_instrument_spec(existing.symbol)
@@ -667,6 +812,17 @@ class IiflPaperExecutionMixin:
                         f"Amended price {new_px} not aligned to TickSize {spec.tick_size}"
                     ),
                 )
+            if new_stop_px is not None and (new_stop_px % spec.tick_size) != Decimal("0"):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="e-request-0001",
+                    error_message=(
+                        f"Amended stop price {new_stop_px} not aligned to TickSize {spec.tick_size}"
+                    ),
+                )
             if spec.max_qty is not None and wire_new_qty > spec.max_qty:
                 return WriteOutcome(
                     status=WriteStatus.DEFINITE_REJECT,
@@ -679,12 +835,20 @@ class IiflPaperExecutionMixin:
                     ),
                 )
 
+            eff_filled = (
+                (wire_filled_qty / lot_size)
+                if q_unit == "lots"
+                else wire_filled_qty
+            )
+            rem_wire_qty = max(Decimal("0"), wire_new_qty - wire_filled_qty)
+            lock_ref_px = new_px if new_px is not None else new_stop_px
+
             # ATOMIC margin check BEFORE mutating existing order lock
-            if existing.side == OrderSide.BUY and new_px is not None:
+            if existing.side == OrderSide.BUY and lock_ref_px is not None:
                 bal = self._ensure_paper_account_locked(existing.account_id)
                 prev_entry = self._paper_locked_by_oid.get(existing.order_id)
                 prev_locked = prev_entry[1] if prev_entry is not None else Decimal("0")
-                required = (new_px * wire_new_qty).quantize(Decimal("0.01"))
+                required = (lock_ref_px * rem_wire_qty).quantize(Decimal("0.01"))
                 if (bal["free"] + prev_locked) < required:
                     return WriteOutcome(
                         status=WriteStatus.DEFINITE_REJECT,
@@ -697,9 +861,16 @@ class IiflPaperExecutionMixin:
                 release = min(bal["locked"], prev_locked)
                 bal["locked"] = bal["locked"] - release + required
                 bal["free"] = bal["free"] + release - required
-                self._paper_locked_by_oid[existing.order_id] = (existing.account_id, required)
+                if required > Decimal("0"):
+                    self._paper_locked_by_oid[existing.order_id] = (existing.account_id, required)
+                else:
+                    self._paper_locked_by_oid.pop(existing.order_id, None)
 
             now_utc = datetime.now(UTC)
+            ext_amended = dict(existing.venue_extensions)
+            if new_stop_px is not None:
+                ext_amended["stop_price"] = str(new_stop_px)
+
             amended = OrderSnapshot(
                 route=existing.route,
                 account_id=existing.account_id,
@@ -708,46 +879,31 @@ class IiflPaperExecutionMixin:
                 client_order_id=existing.client_order_id,
                 side=existing.side,
                 order_type=existing.order_type,
-                status=existing.status,
+                status=(
+                    OrderLifecycleStatus.FILLED
+                    if rem_wire_qty == Decimal("0")
+                    else existing.status
+                ),
                 quantity=new_qty,
-                filled_quantity=existing.filled_quantity,
+                filled_quantity=eff_filled,
                 quantity_unit=q_unit,
                 price=new_px,
                 avg_fill_price=existing.avg_fill_price,
                 position_effect=existing.position_effect,
                 strategy_id=existing.strategy_id,
                 updated_at_utc=now_utc,
-                venue_extensions=dict(existing.venue_extensions),
+                venue_extensions=ext_amended,
             )
             self._paper_orders[amended.order_id] = amended
 
             seeded_tk = self._tickers.get(amended.symbol)
-            am_px = amended.price
-            if (
-                seeded_tk is not None
-                and amended.order_type == OrderType.LIMIT
-                and am_px is not None
-            ):
-                ask_px = seeded_tk.ask_price or seeded_tk.last_price
-                bid_px = seeded_tk.bid_price or seeded_tk.last_price
-                if amended.side == OrderSide.BUY and ask_px is not None and am_px >= ask_px:
-                    amended, fill_ev, _ = self._apply_paper_fill_locked(
-                        order=amended,
-                        fill_price=min(am_px, ask_px),
-                        fill_qty=amended.quantity,
-                        now_utc=now_utc,
-                    )
-                elif (
-                    amended.side == OrderSide.SELL
-                    and bid_px is not None
-                    and am_px <= bid_px
-                ):
-                    amended, fill_ev, _ = self._apply_paper_fill_locked(
-                        order=amended,
-                        fill_price=max(am_px, bid_px),
-                        fill_qty=amended.quantity,
-                        now_utc=now_utc,
-                    )
+            if seeded_tk is not None and amended.status in ACTIVE_PAPER_STATUSES:
+                amended, fill_ev = self._try_execute_paper_order_locked(
+                    amended,
+                    seeded_tk,
+                    now_utc=now_utc,
+                )
+            self._prune_paper_history_locked()
 
         if fill_ev is not None:
             self._emit_event(
@@ -814,6 +970,7 @@ class IiflPaperExecutionMixin:
                 venue_extensions=dict(existing.venue_extensions),
             )
             self._paper_orders[canceled.order_id] = canceled
+            self._prune_paper_history_locked()
         return WriteOutcome(
             status=WriteStatus.SENT,
             intent_id=grant.intent_id,

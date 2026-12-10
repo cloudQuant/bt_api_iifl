@@ -49,6 +49,7 @@ from bt_api_base.contracts.models import (
     OrderSnapshot,
     PositionSnapshot,
     TickerSnapshot,
+    TimeInForce,
 )
 from bt_api_base.contracts.plugins import RouteDescriptor, VenuePluginManifest
 from bt_api_base.contracts.write_safety import (
@@ -569,6 +570,10 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
         if operation == "place_order":
             if not isinstance(request, OrderRequest):
                 raise ContractError("[IIFL___STK] place_order requires OrderRequest")
+            if request.time_in_force == TimeInForce.FOK:
+                raise CapabilityNotSupportedError(
+                    "[IIFL___STK] Official IIFL XTS timeInForce supports DAY and IOC only (no FOK)"
+                )
             native_id = grant.consume(expected_generation=self.current_session_generation())
             return self._paper_place_order(grant, native_id, request)
         if operation == "amend_order":

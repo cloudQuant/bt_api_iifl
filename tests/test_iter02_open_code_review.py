@@ -193,3 +193,224 @@ def test_ocr01_untracked_lots_amend_no_75x_inflation_terminal_guards_and_bool_tr
             asyncio.run(feed.async_get_tick("NSECM:RELIANCE-EQ", xts_message_code=9999))
     finally:
         asyncio.run(feed.aclose())
+
+
+def test_ocr02_paper_partial_fill_stop_margin_stateful_stop_limit_ioc_fok_and_bounded() -> None:
+    from dataclasses import dataclass, field
+    from datetime import UTC, datetime
+
+    from bt_api_base.contracts.errors import CapabilityNotSupportedError
+    from bt_api_base.contracts.models import OrderRequest, TickerSnapshot, TimeInForce
+
+    from bt_api_iifl.live_route_driver import create_iifl_live_route_driver
+    from bt_api_iifl.manifest import build_manifest
+
+    @dataclass
+    class _PaperCfg:
+        route: str = "IIFL___STK"
+        account_id: str = "IIFL0001"
+        environment: str = "paper"
+        write_enabled: bool = True
+        options: dict[str, str] = field(
+            default_factory=lambda: {"initial_equity_inr": "100000"}
+        )
+
+    manifest = build_manifest()
+    driver = create_iifl_live_route_driver(
+        manifest=manifest,
+        descriptor=manifest.routes["IIFL___STK"],
+        route_config=_PaperCfg(),
+    )
+    driver._max_paper_history = 16
+    try:
+        def _pgrant(intent: str, coid: str) -> WriteAdmissionGrant:
+            nid = driver.reserve_native_identity(account_id="IIFL0001", client_order_id=coid)
+            return WriteAdmissionGrant(
+                intent_id=intent,
+                route="IIFL___STK",
+                session_generation=driver.current_session_generation(),
+                native_identity=nid,
+            )
+
+        # 1. FOK rejected with CapabilityNotSupportedError BEFORE consuming grant
+        fok_grant = _pgrant("ocr02-fok", "coid-fok")
+        with pytest.raises(CapabilityNotSupportedError):
+            driver.send_single_write(
+                fok_grant,
+                "place_order",
+                OrderRequest(
+                    symbol="NSECM:RELIANCE-EQ",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    quantity=Decimal("1"),
+                    quantity_unit="shares",
+                    price=Decimal("1280.00"),
+                    time_in_force=TimeInForce.FOK,
+                    client_order_id="coid-fok",
+                ),
+            )
+        assert (
+            fok_grant.consume(expected_generation=driver.current_session_generation())
+            == fok_grant.native_identity
+        )
+
+        # 2. Uncrossed IOC order expires immediately and releases all locked margin
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="IIFL___STK",
+                symbol="NSECM:RELIANCE-EQ",
+                last_price=Decimal("1285.00"),
+                bid_price=Decimal("1284.95"),
+                ask_price=Decimal("1285.05"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        ioc_out = driver.send_single_write(
+            _pgrant("ocr02-ioc", "coid-ioc"),
+            "place_order",
+            OrderRequest(
+                symbol="NSECM:RELIANCE-EQ",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1270.00"),
+                time_in_force=TimeInForce.IOC,
+                client_order_id="coid-ioc",
+            ),
+        )
+        assert ioc_out.status == WriteStatus.SENT
+        assert ioc_out.order is not None
+        assert ioc_out.order.status == OrderLifecycleStatus.EXPIRED
+        assert driver.fetch_balances("IIFL0001")[0].locked == Decimal("0")
+        assert len(driver.fetch_open_orders("IIFL0001")) == 0
+
+        # 3. Oversized BUY STOP_MARKET order cannot bypass INR margin check
+        stop_rej = driver.send_single_write(
+            _pgrant("ocr02-stop-rej", "coid-stop-rej"),
+            "place_order",
+            OrderRequest(
+                symbol="NSECM:RELIANCE-EQ",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_MARKET,
+                quantity=Decimal("1000"),
+                quantity_unit="shares",
+                stop_price=Decimal("1300.00"),
+                client_order_id="coid-stop-rej",
+            ),
+        )
+        assert stop_rej.status == WriteStatus.DEFINITE_REJECT
+        assert stop_rej.error_code == "e-rms-0001"
+
+        # 4. Stateful STOP_LIMIT triggers on spike (1301) and fills on pullback to limit (1295)
+        sl_out = driver.send_single_write(
+            _pgrant("ocr02-sl", "coid-sl"),
+            "place_order",
+            OrderRequest(
+                symbol="NSECM:RELIANCE-EQ",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1295.00"),
+                stop_price=Decimal("1300.00"),
+                client_order_id="coid-sl",
+            ),
+        )
+        assert sl_out.status == WriteStatus.SENT
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="IIFL___STK",
+                symbol="NSECM:RELIANCE-EQ",
+                last_price=Decimal("1301.00"),
+                bid_price=Decimal("1300.95"),
+                ask_price=Decimal("1301.05"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        still_open = driver.get_order("IIFL0001", "NSECM:RELIANCE-EQ", client_order_id="coid-sl")
+        assert still_open is not None and still_open.status == OrderLifecycleStatus.OPEN
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="IIFL___STK",
+                symbol="NSECM:RELIANCE-EQ",
+                last_price=Decimal("1294.50"),
+                bid_price=Decimal("1294.45"),
+                ask_price=Decimal("1294.55"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        now_filled = driver.get_order("IIFL0001", "NSECM:RELIANCE-EQ", client_order_id="coid-sl")
+        assert now_filled is not None and now_filled.status == OrderLifecycleStatus.FILLED
+        assert now_filled.filled_quantity == Decimal("10")
+
+        # 5. Partial fill + crossing amend only executes remaining quantity (not total quantity!)
+        part_out = driver.send_single_write(
+            _pgrant("ocr02-part", "coid-part"),
+            "place_order",
+            OrderRequest(
+                symbol="NSECM:SBIN-EQ",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("800.00"),
+                client_order_id="coid-part",
+            ),
+        )
+        assert part_out.order is not None
+        p_oid = part_out.order.order_id
+        with driver._lock:
+            driver._apply_paper_fill_locked(
+                order=driver._paper_orders[p_oid],
+                fill_price=Decimal("800.00"),
+                fill_qty=Decimal("4"),
+                now_utc=datetime.now(UTC),
+            )
+        driver.seed_ticker(
+            TickerSnapshot(
+                route="IIFL___STK",
+                symbol="NSECM:SBIN-EQ",
+                last_price=Decimal("810.00"),
+                bid_price=Decimal("809.95"),
+                ask_price=Decimal("810.00"),
+                observed_at_utc=datetime.now(UTC),
+            )
+        )
+        am_part = driver.send_single_write(
+            _pgrant("ocr02-part-am", "coid-part"),
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSECM:SBIN-EQ",
+                order_id=p_oid,
+                new_price=Decimal("810.00"),
+            ),
+        )
+        assert am_part.status == WriteStatus.SENT
+        assert am_part.order is not None
+        assert am_part.order.status == OrderLifecycleStatus.FILLED
+        assert am_part.order.filled_quantity == Decimal("10")
+        assert am_part.order.avg_fill_price == Decimal("806.00")
+        sbin_pos = [p for p in driver.fetch_positions("IIFL0001") if p.symbol == "NSECM:SBIN-EQ"]
+        assert len(sbin_pos) == 1 and sbin_pos[0].quantity == Decimal("10")
+
+        # 6. Bounded paper history eviction keeps _paper_orders <= _max_paper_history (16)
+        for i in range(22):
+            cid = f"coid-cap-{i:02d}"
+            driver.send_single_write(
+                _pgrant(f"ocr02-cap-{i}", cid),
+                "place_order",
+                OrderRequest(
+                    symbol="NSECM:IDEA-EQ",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.MARKET,
+                    quantity=Decimal("1"),
+                    quantity_unit="shares",
+                    client_order_id=cid,
+                ),
+            )
+        assert len(driver._paper_orders) <= 16
+        assert len(driver._paper_fills) <= 16
+    finally:
+        driver.close()
+
