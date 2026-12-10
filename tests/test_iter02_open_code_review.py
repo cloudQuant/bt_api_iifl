@@ -1007,6 +1007,31 @@ def test_ocr07_bounded_lru_instrument_registry_hyphenated_nse_equities_and_contr
     assert _SYMBOL_TO_TOKEN["NSEFO:TMPOPT26DEC20029CE"] == 910029
 
 
+def test_ocr08_ci_release_workflows_and_readme_contract_alignment() -> None:
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_text = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    rel_text = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+
+    assert "bt_api_base>=1.0.0,<2.0.0" in ci_text
+    assert "bt_api_base>=0.15,<1.0" not in ci_text
+    assert "ruff check --no-cache src tests" in ci_text
+    assert "ruff check bt_api_iifl" not in ci_text
+    assert "mypy --config-file pyproject.toml src/bt_api_iifl tests" in ci_text
+    assert "-W error::ResourceWarning" in ci_text
+    assert "dev" in ci_text
+    assert "permissions:\n  contents: read" in ci_text
+
+    assert "permissions:\n  contents: read" in rel_text
+    assert "mypy --config-file pyproject.toml src/bt_api_iifl tests" in rel_text
+
+    assert "IiflSocketIoStreamAdapter" in readme_text
+    assert "IiflMarketDataSocketStream" not in readme_text
+
+
+
 
 
 

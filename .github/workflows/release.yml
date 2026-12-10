@@ -6,9 +6,32 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies and verify
+        run: |
+          pip install "bt_api_base>=1.0.0,<2.0.0"
+          pip install -e .
+          pip install pytest pytest-asyncio ruff mypy build
+          ruff check --no-cache src tests
+          mypy --config-file pyproject.toml src/bt_api_iifl tests
+          python -m pytest -W error::ResourceWarning tests -q --tb=short
+
   release:
     runs-on: ubuntu-latest
+    needs: verify
     permissions:
       contents: write
     steps:

@@ -20,7 +20,7 @@
 
 - Declared: `kline_history`, `account_snapshot`, `positions_snapshot`, `orders_snapshot`, `place_order`, `cancel_order`, `amend_order` (`amend_semantics="amend_atomic"`).
 - Excluded from `manifest.capabilities`:
-  - `market_stream` (`market_stream_ref=None`): IIFL Blaze XTS uses Socket.IO (`/interactive/socket.io` and `/apimarketdata/socket.io`) rather than raw RFC-6455 WebSocket; pure frame normalization and an optional `python-socketio` bridge are provided via `IiflMarketDataSocketStream` and `typed_ports[MarketStreamPort]`.
+  - `market_stream` (`market_stream_ref=None`): IIFL Blaze XTS uses Socket.IO (`/interactive/socket.io` and `/apimarketdata/socket.io`) rather than raw RFC-6455 WebSocket; pure frame normalization and an optional `python-socketio` bridge are provided via `IiflSocketIoStreamAdapter` and `typed_ports[MarketStreamPort]`.
   - `cancel_all`: `POST /interactive/orders/cancelall` cancels orders only within a single `exchangeSegment` rather than atomically across all segments.
 
 ## Platform Boundary Note
