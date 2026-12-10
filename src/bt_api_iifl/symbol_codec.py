@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -47,15 +48,49 @@ IIFL_SEGMENT_NAME_TO_ID: dict[str, int] = {
 }
 IIFL_SEGMENT_ID_TO_NAME: dict[int, str] = {v: k for k, v in IIFL_SEGMENT_NAME_TO_ID.items()}
 VALID_IIFL_SEGMENTS: frozenset[str] = frozenset(IIFL_SEGMENT_NAME_TO_ID.keys())
+MAX_REGISTERED_INSTRUMENTS = 250_000
 
 _TICKER_BODY_RE = re.compile(r"^[A-Z0-9][A-Z0-9&._\-]{0,63}$")
 _OPTION_SUFFIX_RE = re.compile(r"^([A-Z0-9&._\-]+?)(\d+(?:\.\d+)?)(CE|PE)$")
+_NSE_CASH_SERIES_SUFFIXES: tuple[str, ...] = (
+    "-EQ",
+    "-BE",
+    "-BZ",
+    "-BL",
+    "-BT",
+    "-GC",
+    "-IL",
+    "-IQ",
+    "-IT",
+    "-IV",
+    "-MF",
+    "-N1",
+    "-N2",
+    "-N3",
+    "-RR",
+    "-SG",
+    "-SM",
+    "-ST",
+    "-W1",
+    "-INDEX",
+)
+_BSE_CASH_SERIES_SUFFIXES: tuple[str, ...] = (
+    "-A",
+    "-B",
+    "-T",
+    "-XT",
+    "-Z",
+    "-M",
+    "-MT",
+    "-INDEX",
+)
 
 __all__ = [
     "IIFL_SEGMENT_ID_TO_NAME",
     "IIFL_SEGMENT_NAME_TO_ID",
     "IiflResolvedInstrument",
     "IiflSymbolCodec",
+    "MAX_REGISTERED_INSTRUMENTS",
     "VALID_IIFL_SEGMENTS",
     "build_default_iifl_specs",
     "lookup_symbol_by_segment_and_id",
@@ -64,6 +99,15 @@ __all__ = [
     "register_iifl_instrument_token",
     "resolve_xts_instrument",
 ]
+
+
+def _reject_control_chars(raw: str, *, field_name: str) -> str:
+    for ch in raw:
+        if ord(ch) < 32 or ord(ch) == 127:
+            raise ContractError(
+                f"[IIFL] {field_name} contains forbidden ASCII control character (ord={ord(ch)})"
+            )
+    return raw
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,8 +122,8 @@ class IiflResolvedInstrument:
 
 
 _REGISTRY_LOCK = threading.RLock()
-_SYMBOL_TO_TOKEN: dict[str, int] = {}
-_SEG_TOKEN_TO_SYMBOL: dict[tuple[str, int], str] = {}
+_SYMBOL_TO_TOKEN: OrderedDict[str, int] = OrderedDict()
+_SEG_TOKEN_TO_SYMBOL: OrderedDict[tuple[str, int], str] = OrderedDict()
 
 # Verified baseline NSE/BSE/MCX exchangeInstrumentIDs (and enriched dynamically from Master Dump)
 _DEFAULT_INSTRUMENTS: tuple[tuple[str, str, int, str, str, str | None], ...] = (
@@ -98,31 +142,71 @@ _DEFAULT_INSTRUMENTS: tuple[tuple[str, str, int, str, str, str | None], ...] = (
     ("BSECM", "SBIN-A", 500112, "0.05", "1", "50000"),
     ("MCXFO", "CRUDEOIL26DECFUT", 425101, "1.00", "100", "10000"),
 )
+_PROTECTED_DEFAULT_SYMBOLS: frozenset[str] = frozenset(
+    f"{seg}:{body}" for seg, body, *_ in _DEFAULT_INSTRUMENTS
+)
+_PROTECTED_DEFAULT_SEG_TOKENS: frozenset[tuple[str, int]] = frozenset(
+    (seg, tok) for seg, _body, tok, *_ in _DEFAULT_INSTRUMENTS
+)
 
 
 def register_iifl_instrument_token(
     exchange_segment: str | int,
     symbol_body_or_canonical: str,
     exchange_instrument_id: int,
+    *,
+    max_entries: int | None = None,
 ) -> str:
-    """Register bidirectional `(exchangeSegment, symbol) <-> exchangeInstrumentID` mapping."""
+    """Register bidirectional `(exchangeSegment, symbol) <-> exchangeInstrumentID` with LRU cap."""
     seg_name, _seg_id = normalize_xts_segment(exchange_segment)
     if isinstance(exchange_instrument_id, bool) or exchange_instrument_id <= 0:
         raise ContractError(
             "[IIFL] exchangeInstrumentID must be a positive integer, "
             f"got {exchange_instrument_id!r}"
         )
-    raw_body = str(symbol_body_or_canonical or "").strip().upper()
+    unstripped = _reject_control_chars(
+        str(symbol_body_or_canonical or ""), field_name="symbol"
+    )
+    raw_body = unstripped.strip().upper()
     if ":" in raw_body:
         _prefix, raw_body = raw_body.split(":", 1)
         raw_body = raw_body.strip()
     if not raw_body or not _TICKER_BODY_RE.match(raw_body):
         raise ContractError(f"[IIFL] Invalid symbol body {symbol_body_or_canonical!r}")
     canon = f"{seg_name}:{raw_body}"
+    inst_int = int(exchange_instrument_id)
+    cap = max(
+        len(_PROTECTED_DEFAULT_SYMBOLS) + 1,
+        int(max_entries if max_entries is not None else MAX_REGISTERED_INSTRUMENTS),
+    )
     with _REGISTRY_LOCK:
-        _SYMBOL_TO_TOKEN[canon] = int(exchange_instrument_id)
+        _SYMBOL_TO_TOKEN[canon] = inst_int
+        _SYMBOL_TO_TOKEN.move_to_end(canon)
         if not raw_body.isdigit():
-            _SEG_TOKEN_TO_SYMBOL[(seg_name, int(exchange_instrument_id))] = canon
+            seg_tok = (seg_name, inst_int)
+            _SEG_TOKEN_TO_SYMBOL[seg_tok] = canon
+            _SEG_TOKEN_TO_SYMBOL.move_to_end(seg_tok)
+
+        while len(_SYMBOL_TO_TOKEN) > cap:
+            evict_sym = next(
+                (k for k in _SYMBOL_TO_TOKEN if k not in _PROTECTED_DEFAULT_SYMBOLS),
+                None,
+            )
+            if evict_sym is None:
+                break
+            ev_tok = _SYMBOL_TO_TOKEN.pop(evict_sym)
+            ev_seg = evict_sym.split(":", 1)[0]
+            if _SEG_TOKEN_TO_SYMBOL.get((ev_seg, ev_tok)) == evict_sym:
+                _SEG_TOKEN_TO_SYMBOL.pop((ev_seg, ev_tok), None)
+
+        while len(_SEG_TOKEN_TO_SYMBOL) > cap:
+            evict_pair = next(
+                (k for k in _SEG_TOKEN_TO_SYMBOL if k not in _PROTECTED_DEFAULT_SEG_TOKENS),
+                None,
+            )
+            if evict_pair is None:
+                break
+            _SEG_TOKEN_TO_SYMBOL.pop(evict_pair, None)
     return canon
 
 
@@ -134,7 +218,8 @@ def normalize_xts_segment(raw_segment: str | int) -> tuple[str, int]:
             raise ContractError(f"[IIFL] Unsupported XTS exchangeSegment ID {raw_segment!r}")
         return name, raw_segment
 
-    text = str(raw_segment or "").strip().upper()
+    unstripped = _reject_control_chars(str(raw_segment or ""), field_name="exchangeSegment")
+    text = unstripped.strip().upper()
     if text.isdigit():
         seg_id = int(text)
         name = IIFL_SEGMENT_ID_TO_NAME.get(seg_id)
@@ -177,14 +262,15 @@ for _seg, _body, _tok, _tick, _lot, _max_q in _DEFAULT_INSTRUMENTS:
 def _is_derivative_body(body: str) -> bool:
     if body.endswith("FUT"):
         return True
-    if body.endswith(("-EQ", "-BE", "-BZ", "-A", "-B", "-INDEX")):
+    if body.endswith(_NSE_CASH_SERIES_SUFFIXES) or body.endswith(_BSE_CASH_SERIES_SUFFIXES):
         return False
     return bool(_OPTION_SUFFIX_RE.match(body))
 
 
 def parse_iifl_symbol(symbol: str) -> tuple[str, str]:
     """Parse an IIFL symbol into `(exchange_segment, normalized_body)`."""
-    raw = str(symbol or "").strip().upper()
+    unstripped = _reject_control_chars(str(symbol or ""), field_name="symbol")
+    raw = unstripped.strip().upper()
     if not raw or ":" not in raw:
         raise ContractError(
             f"[IIFL] Symbol {symbol!r} must include explicit segment/exchange prefix "
@@ -209,19 +295,29 @@ def parse_iifl_symbol(symbol: str) -> tuple[str, str]:
             raise ContractError(f"[IIFL] Numeric exchangeInstrumentID must be > 0 in {symbol!r}")
         with _REGISTRY_LOCK:
             known = _SEG_TOKEN_TO_SYMBOL.get((seg, tok))
+            if known is not None:
+                _SEG_TOKEN_TO_SYMBOL.move_to_end((seg, tok))
         if known is not None:
             return known.split(":", 1)[0], known.split(":", 1)[1]
         return seg, str(tok)
 
-    # Normalize bare cash equity symbol like `NSE:RELIANCE` -> `NSECM:RELIANCE-EQ` when `-EQ` exists
-    if seg == "NSECM" and "-" not in body and not _is_derivative_body(body):
+    # Normalize bare cash equity symbols (including hyphenated roots like `NSE:BAJAJ-AUTO`) to `-EQ`
+    if (
+        seg == "NSECM"
+        and not body.endswith(_NSE_CASH_SERIES_SUFFIXES)
+        and not _is_derivative_body(body)
+    ):
         eq_cand = f"{seg}:{body}-EQ"
         with _REGISTRY_LOCK:
             has_eq = eq_cand in _SYMBOL_TO_TOKEN
             has_bare = f"{seg}:{body}" in _SYMBOL_TO_TOKEN
         if has_eq or not has_bare:
             body = f"{body}-EQ"
-    elif seg == "BSECM" and "-" not in body and not _is_derivative_body(body):
+    elif (
+        seg == "BSECM"
+        and not body.endswith(_BSE_CASH_SERIES_SUFFIXES)
+        and not _is_derivative_body(body)
+    ):
         a_cand = f"{seg}:{body}-A"
         with _REGISTRY_LOCK:
             if a_cand in _SYMBOL_TO_TOKEN:
@@ -238,29 +334,47 @@ def lookup_symbol_by_segment_and_id(
 ) -> str:
     """Resolve canonical `<SEGMENT>:<SYMBOL>` from `(exchangeSegment, exchangeInstrumentID)`."""
     seg_name, _ = normalize_xts_segment(exchange_segment)
-    tok_str = str(exchange_instrument_id or "").strip()
+    tok_raw = _reject_control_chars(
+        str(exchange_instrument_id if exchange_instrument_id is not None else ""),
+        field_name="exchangeInstrumentID",
+    )
+    tok_str = tok_raw.strip()
     if tok_str.isdigit() and int(tok_str) > 0:
         tok = int(tok_str)
         with _REGISTRY_LOCK:
             known = _SEG_TOKEN_TO_SYMBOL.get((seg_name, tok))
+            if known is not None:
+                _SEG_TOKEN_TO_SYMBOL.move_to_end((seg_name, tok))
         if known is not None:
             return known
-        if trading_symbol_hint and str(trading_symbol_hint).strip():
-            hint = str(trading_symbol_hint).strip().upper()
-            hint_body = hint.split(":", 1)[1].strip() if ":" in hint else hint
-            if seg_name == "NSECM" and "-" not in hint_body and not hint_body.isdigit():
-                hint_body = f"{hint_body}-EQ"
-            if _TICKER_BODY_RE.match(hint_body) and not hint_body.isdigit():
-                return register_iifl_instrument_token(seg_name, hint_body, tok)
+        if trading_symbol_hint is not None:
+            hint_checked = _reject_control_chars(
+                str(trading_symbol_hint), field_name="TradingSymbol"
+            )
+            if hint_checked.strip():
+                hint = hint_checked.strip().upper()
+                hint_body = hint.split(":", 1)[1].strip() if ":" in hint else hint
+                if (
+                    seg_name == "NSECM"
+                    and not hint_body.endswith(_NSE_CASH_SERIES_SUFFIXES)
+                    and not hint_body.isdigit()
+                    and not _is_derivative_body(hint_body)
+                ):
+                    hint_body = f"{hint_body}-EQ"
+                if _TICKER_BODY_RE.match(hint_body) and not hint_body.isdigit():
+                    return register_iifl_instrument_token(seg_name, hint_body, tok)
         return f"{seg_name}:{tok}"
 
-    if trading_symbol_hint and str(trading_symbol_hint).strip():
-        hint_raw = str(trading_symbol_hint).strip()
-        if ":" in hint_raw:
-            s, b = parse_iifl_symbol(hint_raw)
+    if trading_symbol_hint is not None:
+        hint_raw = _reject_control_chars(
+            str(trading_symbol_hint), field_name="TradingSymbol"
+        ).strip()
+        if hint_raw:
+            if ":" in hint_raw:
+                s, b = parse_iifl_symbol(hint_raw)
+                return f"{s}:{b}"
+            s, b = parse_iifl_symbol(f"{seg_name}:{hint_raw}")
             return f"{s}:{b}"
-        s, b = parse_iifl_symbol(f"{seg_name}:{hint_raw}")
-        return f"{s}:{b}"
 
     raise ContractError(
         f"[IIFL] Cannot resolve symbol from segment={exchange_segment!r}, "

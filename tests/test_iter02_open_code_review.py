@@ -957,6 +957,57 @@ def test_ocr06_carryforward_position_avg_ohlc_envelope_flat_mtm_and_typed_ports_
         asyncio.run(prelogin_feed.aclose())
 
 
+def test_ocr07_bounded_lru_instrument_registry_hyphenated_nse_equities_and_control_chars() -> None:
+    from bt_api_iifl.symbol_codec import (
+        _SEG_TOKEN_TO_SYMBOL,
+        _SYMBOL_TO_TOKEN,
+        IiflSymbolCodec,
+        lookup_symbol_by_segment_and_id,
+        parse_iifl_symbol,
+        register_iifl_instrument_token,
+    )
+
+    codec = IiflSymbolCodec("STK")
+
+    # 1. Hyphenated NSE cash equities normalize deterministically to -EQ with base_ccy preserved
+    assert parse_iifl_symbol("NSE:BAJAJ-AUTO") == ("NSECM", "BAJAJ-AUTO-EQ")
+    assert codec.to_canonical_symbol("NSECM:BAJAJ-AUTO") == "NSECM:BAJAJ-AUTO-EQ"
+    assert codec.to_canonical_symbol("NSECM:BAJAJ-AUTO-EQ") == "NSECM:BAJAJ-AUTO-EQ"
+    assert codec.to_canonical_symbol("NSECM:BAJAJ-AUTO-BE") == "NSECM:BAJAJ-AUTO-BE"
+    inst_id = codec.to_instrument_id("NSE:BAJAJ-AUTO")
+    assert inst_id.canonical_symbol == "NSECM:BAJAJ-AUTO-EQ"
+    assert inst_id.base_ccy == "BAJAJ-AUTO"
+
+    # Hint normalization on lookup_symbol_by_segment_and_id for hyphenated equities
+    reg_sym = lookup_symbol_by_segment_and_id("NSECM", 16669, trading_symbol_hint="BAJAJ-AUTO")
+    assert reg_sym == "NSECM:BAJAJ-AUTO-EQ"
+
+    # 2. Raw control characters before .strip() rejected fail-closed
+    with pytest.raises(ContractError):
+        parse_iifl_symbol("NSECM:RELIANCE-EQ\r\n")
+    with pytest.raises(ContractError):
+        register_iifl_instrument_token("NSECM", "TESTSYM-EQ\n", 991111)
+
+    # 3. Bounded LRU cap evicts oldest dynamic symbols while protecting baseline defaults
+    cap = 20
+    for idx in range(30):
+        register_iifl_instrument_token(
+            "NSEFO",
+            f"TMPOPT26DEC{20000 + idx}CE",
+            910000 + idx,
+            max_entries=cap,
+        )
+    assert len(_SYMBOL_TO_TOKEN) <= cap
+    assert len(_SEG_TOKEN_TO_SYMBOL) <= cap
+    # Baseline RELIANCE-EQ (2885) and NIFTY26DECFUT (54120) remain protected
+    assert _SYMBOL_TO_TOKEN["NSECM:RELIANCE-EQ"] == 2885
+    assert _SYMBOL_TO_TOKEN["NSEFO:NIFTY26DECFUT"] == 54120
+    # Oldest dynamic symbol evicted while newest dynamic symbols remain
+    assert "NSEFO:TMPOPT26DEC20000CE" not in _SYMBOL_TO_TOKEN
+    assert _SYMBOL_TO_TOKEN["NSEFO:TMPOPT26DEC20029CE"] == 910029
+
+
+
 
 
 
