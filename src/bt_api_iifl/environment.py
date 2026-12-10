@@ -163,7 +163,11 @@ def validate_environment_url(
     label: str = "root_base_url",
 ) -> str:
     """Validate URL scheme/host and prevent cross-wiring `paper` to live IIFL servers."""
-    cleaned = str(url or "").strip().rstrip("/")
+    raw_str = str(url or "").strip()
+    for ch in raw_str:
+        if ord(ch) < 32 or ord(ch) == 127:
+            raise ContractError(f"[IIFL] {label} contains forbidden control character")
+    cleaned = raw_str.rstrip("/")
     if not cleaned:
         raise ContractError(f"[IIFL] {label} must not be empty")
     parsed = urlparse(cleaned)
@@ -171,6 +175,10 @@ def validate_environment_url(
     host = (parsed.hostname or "").lower()
     if scheme not in {"https", "wss", "http", "ws"} or not host:
         raise ContractError(f"[IIFL] Invalid {label} URL: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError(f"[IIFL] {label} must not contain embedded URL credentials")
+    if parsed.query or parsed.fragment:
+        raise ContractError(f"[IIFL] {label} must not contain URL query or fragment components")
     if scheme in {"http", "ws"} and host not in _LOCAL_MOCK_HOSTS:
         raise ContractError(f"[IIFL] Non-TLS {label} {url!r} is forbidden outside local test hosts")
     if environment == "paper" and is_live_iifl_host(cleaned):
@@ -189,6 +197,7 @@ def validate_hostlookup_connection_string(
     connection_string: str,
     *,
     environment: IiflEnvironment = "live",
+    allow_local_mock: bool = False,
 ) -> str:
     """Validate `POST /hostlookup` `connectionString` against SSRF and cross-environment leaks."""
     cleaned = validate_environment_url(
@@ -197,12 +206,16 @@ def validate_hostlookup_connection_string(
         label="hostlookup_connection_string",
     )
     parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
-    if environment == "live" and not (is_live_iifl_host(cleaned) or host in _LOCAL_MOCK_HOSTS):
-        raise ContractError(
-            f"[IIFL] Rejected untrusted hostlookup connectionString host {host!r}; "
-            "expected official *.iifl.com domain"
-        )
+    if environment == "live":
+        if allow_local_mock and host in _LOCAL_MOCK_HOSTS:
+            return cleaned
+        if scheme not in {"https", "wss"} or not is_live_iifl_host(cleaned):
+            raise ContractError(
+                f"[IIFL] Rejected untrusted hostlookup connectionString host {host!r}; "
+                "expected HTTPS official *.iifl.com domain"
+            )
     return cleaned
 
 

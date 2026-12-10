@@ -21,6 +21,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from bt_api_base.adapter.security import CredentialBinding
@@ -58,6 +59,8 @@ from bt_api_iifl.environment import (
     INTERACTIVE_PATH_PREFIX,
     IiflEndpointProfile,
     IiflEnvironment,
+    is_live_iifl_host,
+    resolve_endpoint_profile,
     validate_hostlookup_connection_string,
 )
 from bt_api_iifl.errors import (
@@ -220,6 +223,7 @@ class IiflRequestData(Feed, RestFeedMixin):
                 binding=self._credential_binding,
                 transport=async_transport,
             )
+            self._retired_async_engines: list[AsyncHttpEngine] = []
             self._wire_local = threading.local()
             self._is_closed = False
             self._connected = True
@@ -364,6 +368,11 @@ class IiflRequestData(Feed, RestFeedMixin):
         self._connected = False
         self._is_closed = True
         self.http_engine.close()
+        with self._session_lock:
+            retired = list(self._retired_async_engines)
+            self._retired_async_engines.clear()
+        for old_async in retired:
+            await old_async.aclose()
         await self.async_http_engine.aclose()
 
     def get_environment_info(self) -> dict[str, Any]:
@@ -740,9 +749,14 @@ class IiflRequestData(Feed, RestFeedMixin):
             conn_str = str(res.get("connectionString") or res.get("ConnectionString") or "").strip()
             uniq_key = str(res.get("uniqueKey") or res.get("UniqueKey") or "").strip()
             if conn_str:
+                cur_host = (urlparse(self._profile.root_base_url).hostname or "").lower()
+                allow_local = (not is_live_iifl_host(self._profile.root_base_url)) and (
+                    cur_host in {"localhost", "127.0.0.1", "mock.iifl.local", "test.iifl.local"}
+                )
                 validated = validate_hostlookup_connection_string(
                     conn_str,
                     environment=self._environment,
+                    allow_local_mock=allow_local,
                 )
                 root_clean = (
                     validated[: -len(INTERACTIVE_PATH_PREFIX)].rstrip("/")
@@ -753,6 +767,18 @@ class IiflRequestData(Feed, RestFeedMixin):
                     if uniq_key:
                         self._hostlookup_unique_key = uniq_key
                     if root_clean != self.http_engine.base_url:
+                        new_profile = resolve_endpoint_profile(
+                            self._environment,
+                            custom_rest_url=root_clean,
+                        )
+                        self._profile = new_profile
+                        self._params.profile = new_profile
+                        self._params.rest_url = new_profile.root_base_url
+                        self._params.interactive_url = new_profile.interactive_base_url
+                        self._params.market_data_url = new_profile.market_data_base_url
+                        self._params.wss_url = new_profile.market_data_ws_url
+                        self._params.acct_wss_url = new_profile.interactive_ws_url
+
                         old_engine = self.http_engine
                         self.http_engine = HttpEngine(
                             venue="IIFL",
@@ -764,6 +790,18 @@ class IiflRequestData(Feed, RestFeedMixin):
                             transport=self._sync_transport,
                         )
                         old_engine.close()
+
+                        old_async = self.async_http_engine
+                        self.async_http_engine = AsyncHttpEngine(
+                            venue="IIFL",
+                            base_url=root_clean,
+                            timeout_sec=self._timeout_sec,
+                            max_read_retries=self._max_read_retries,
+                            rate_limiter=self._rate_limiter,
+                            binding=self._credential_binding,
+                            transport=self._async_transport,
+                        )
+                        self._retired_async_engines.append(old_async)
         return resp
 
     def login_interactive(
