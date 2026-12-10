@@ -81,7 +81,8 @@ def normalize_raw_xts_token(raw_token: str | None) -> str:
     """Normalize an XTS token by stripping whitespace and any accidental `'Bearer '` prefix."""
     if not raw_token:
         return ""
-    cleaned = validate_no_control_chars(str(raw_token).strip(), field_name="token")
+    raw_str = validate_no_control_chars(str(raw_token), field_name="token")
+    cleaned = raw_str.strip()
     if cleaned.lower().startswith("bearer "):
         cleaned = cleaned[7:].strip()
     return cleaned
@@ -99,7 +100,7 @@ def _pick_non_conflicting_slot(
         raw = source.get(key)
         if raw is None or isinstance(raw, bool):
             continue
-        val = validate_no_control_chars(str(raw).strip(), field_name=key)
+        val = validate_no_control_chars(str(raw), field_name=key).strip()
         if not val:
             continue
         if found_key is not None and val != found_val:
@@ -347,12 +348,16 @@ def build_xts_login_payload(
         default_key = str(binding.api_key or "").strip()
         default_sec = str(binding.api_secret or "").strip()
 
-    eff_key = validate_no_control_chars((app_key or default_key).strip(), field_name="appKey")
-    eff_sec = validate_no_control_chars((secret_key or default_sec).strip(), field_name="secretKey")
-    eff_src = validate_no_control_chars(
-        (source or binding.public_metadata.get("source") or DEFAULT_XTS_SOURCE).strip(),
-        field_name="source",
+    raw_key = app_key if app_key is not None else default_key
+    raw_sec = secret_key if secret_key is not None else default_sec
+    raw_src = (
+        source
+        if source is not None
+        else (binding.public_metadata.get("source") or DEFAULT_XTS_SOURCE)
     )
+    eff_key = validate_no_control_chars(str(raw_key), field_name="appKey").strip()
+    eff_sec = validate_no_control_chars(str(raw_sec), field_name="secretKey").strip()
+    eff_src = validate_no_control_chars(str(raw_src), field_name="source").strip()
     if not eff_key or not eff_sec:
         raise ContractError(f"[IIFL] XTS {api_domain} login requires both appKey and secretKey")
     return {
@@ -369,17 +374,18 @@ def build_hostlookup_payload(
     version: str | None = None,
 ) -> dict[str, str]:
     """Build official `POST https://ttblaze.iifl.com/hostlookup` JSON body."""
-    pwd = validate_no_control_chars(
-        (access_password or str(binding.extra_secrets.get("hostlookup_password") or "")).strip(),
-        field_name="accesspassword",
+    raw_pwd = (
+        access_password
+        if access_password is not None
+        else str(binding.extra_secrets.get("hostlookup_password") or "")
     )
-    ver = validate_no_control_chars(
-        (
-            version
-            or str(binding.public_metadata.get("hostlookup_version") or DEFAULT_HOSTLOOKUP_VERSION)
-        ).strip(),
-        field_name="version",
+    raw_ver = (
+        version
+        if version is not None
+        else str(binding.public_metadata.get("hostlookup_version") or DEFAULT_HOSTLOOKUP_VERSION)
     )
+    pwd = validate_no_control_chars(str(raw_pwd), field_name="accesspassword").strip()
+    ver = validate_no_control_chars(str(raw_ver), field_name="version").strip()
     if not pwd:
         raise ContractError("[IIFL] POST /hostlookup requires non-empty access_password")
     return {
@@ -395,8 +401,8 @@ def build_thirdparty_login_url(
     root_base_url: str = LIVE_ROOT_URL,
 ) -> str:
     """Build official IIFL Blaze XTS third-party browser login URL."""
-    clean_key = validate_no_control_chars(str(app_key or "").strip(), field_name="appKey")
-    clean_ret = validate_no_control_chars(str(return_url or "").strip(), field_name="returnURL")
+    clean_key = validate_no_control_chars(str(app_key or ""), field_name="appKey").strip()
+    clean_ret = validate_no_control_chars(str(return_url or ""), field_name="returnURL").strip()
     if not clean_key or not clean_ret:
         raise ContractError("[IIFL] thirdparty login URL requires non-empty appKey and returnURL")
     parsed_ret = urlparse(clean_ret)
@@ -416,7 +422,9 @@ def build_thirdparty_login_url(
 
 def extract_access_token_from_redirect(redirect_url: str) -> str:
     """Extract `accessToken` / `token` parameter from IIFL thirdparty callback query or fragment."""
-    cleaned = validate_no_control_chars(str(redirect_url or "").strip(), field_name="redirect_url")
+    cleaned = validate_no_control_chars(
+        str(redirect_url or ""), field_name="redirect_url"
+    ).strip()
     if not cleaned:
         raise ContractError("[IIFL] redirect_url must not be empty")
     parsed = urlparse(cleaned)

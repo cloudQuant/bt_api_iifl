@@ -437,14 +437,22 @@ def extract_iifl_error_from_exception(
 ) -> IiflClassifiedError | None:
     """Extract JSON error envelope embedded in `RequestFailedError` (HTTP 400/401/403/429/500)."""
     raw_text = str(exc).strip()
-    idx = raw_text.find("{")
-    if idx >= 0:
+    decoder = json.JSONDecoder()
+    search_pos = 0
+    while True:
+        idx = raw_text.find("{", search_pos)
+        if idx < 0:
+            break
         try:
-            parsed = json.loads(raw_text[idx:])
-        except Exception:
-            parsed = None
+            parsed, _ = decoder.raw_decode(raw_text, idx)
+        except json.JSONDecodeError:
+            search_pos = idx + 1
+            continue
         if isinstance(parsed, Mapping):
-            classified = classify_iifl_error(parsed, binding=binding, operation_kind=operation_kind)
+            classified = classify_iifl_error(
+                parsed, binding=binding, operation_kind=operation_kind
+            )
             if classified is not None:
                 return classified
+        search_pos = idx + 1
     return None

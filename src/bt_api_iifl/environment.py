@@ -18,6 +18,7 @@ Environment invariants:
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlparse
@@ -59,6 +60,7 @@ _LOCAL_MOCK_HOSTS: frozenset[str] = frozenset(
     {
         "localhost",
         "127.0.0.1",
+        "::1",
         PAPER_MOCK_HOST,
         "test.iifl.local",
         "mock.venue.local",
@@ -124,6 +126,11 @@ def parse_iifl_environment(
     paper: bool | None = None,
 ) -> IiflEnvironment:
     """Normalize environment string / `paper` flag fail-closed."""
+    if raw_environment is not None:
+        raw_env_str = str(raw_environment)
+        for ch in raw_env_str:
+            if ord(ch) < 32 or ord(ch) == 127:
+                raise ContractError("[IIFL] environment contains forbidden control character")
     if raw_environment is not None and str(raw_environment).strip():
         token = str(raw_environment).strip().lower()
         if token in {"live", "prod", "production"}:
@@ -161,12 +168,14 @@ def validate_environment_url(
     url: str,
     *,
     label: str = "root_base_url",
+    allow_local_mock: bool = False,
 ) -> str:
     """Validate URL scheme/host and prevent cross-wiring `paper` to live IIFL servers."""
-    raw_str = str(url or "").strip()
-    for ch in raw_str:
+    unstripped = str(url or "")
+    for ch in unstripped:
         if ord(ch) < 32 or ord(ch) == 127:
             raise ContractError(f"[IIFL] {label} contains forbidden control character")
+    raw_str = unstripped.strip()
     cleaned = raw_str.rstrip("/")
     if not cleaned:
         raise ContractError(f"[IIFL] {label} must not be empty")
@@ -179,6 +188,19 @@ def validate_environment_url(
         raise ContractError(f"[IIFL] {label} must not contain embedded URL credentials")
     if parsed.query or parsed.fragment:
         raise ContractError(f"[IIFL] {label} must not contain URL query or fragment components")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if not ip_obj.is_loopback:
+            raise ContractError(
+                f"[IIFL] Non-loopback IP literal {host!r} is forbidden for {label}"
+            )
+        if environment == "live" and not allow_local_mock:
+            raise ContractError(
+                f"[IIFL] Raw IP literal {host!r} is forbidden for live {label}"
+            )
     if scheme in {"http", "ws"} and host not in _LOCAL_MOCK_HOSTS:
         raise ContractError(f"[IIFL] Non-TLS {label} {url!r} is forbidden outside local test hosts")
     if environment == "paper" and is_live_iifl_host(cleaned):
@@ -204,6 +226,7 @@ def validate_hostlookup_connection_string(
         environment,
         connection_string,
         label="hostlookup_connection_string",
+        allow_local_mock=allow_local_mock,
     )
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()

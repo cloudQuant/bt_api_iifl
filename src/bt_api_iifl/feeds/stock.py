@@ -344,10 +344,12 @@ class IiflRequestDataStock(IiflRequestData):
 
     def _dealer_client_params(self, client_id: str | None = None) -> dict[str, str]:
         """Build optional `clientID` parameter required by XTS when `isInvestorClient=False`."""
-        eff = validate_no_control_chars(
-            (client_id or ("" if self.is_investor_client else self.client_code)).strip(),
-            field_name="clientID",
+        raw_cid = (
+            str(client_id)
+            if client_id is not None
+            else ("" if self.is_investor_client else self.client_code)
         )
+        eff = validate_no_control_chars(raw_cid, field_name="clientID").strip()
         return {"clientID": eff} if eff else {}
 
     # ------------------------------------------------------------------
@@ -927,7 +929,7 @@ class IiflRequestDataStock(IiflRequestData):
 
     def search_instruments(self, search_string: str) -> RequestData:
         """Call official `GET /apimarketdata/search/instruments?searchString=...`."""
-        q = validate_no_control_chars(str(search_string or "").strip(), field_name="searchString")
+        q = validate_no_control_chars(str(search_string or ""), field_name="searchString").strip()
         if not q:
             raise ContractError("[IIFL] search_instruments requires non-empty search_string")
         return self.request(
@@ -1023,11 +1025,13 @@ class IiflRequestDataStock(IiflRequestData):
             "orderUniqueIdentifier": uniq_id,
             **self._dealer_client_params(client_id),
         }
-        if api_order_source and str(api_order_source).strip():
-            body["apiOrderSource"] = validate_no_control_chars(
-                str(api_order_source).strip(),
+        if api_order_source is not None:
+            clean_src = validate_no_control_chars(
+                str(api_order_source),
                 field_name="apiOrderSource",
-            )
+            ).strip()
+            if clean_src:
+                body["apiOrderSource"] = clean_src
         return resolved.canonical_symbol, body
 
     def place_order(
@@ -1196,9 +1200,12 @@ class IiflRequestDataStock(IiflRequestData):
         client_id: str | None = None,
     ) -> RequestData:
         """Call official `PUT /interactive/orders` (atomic order modification)."""
+        if isinstance(app_order_id, bool):
+            raise ContractError("[IIFL] appOrderID must not be a boolean")
         oid_str = validate_no_control_chars(
-            str(app_order_id or "").strip(), field_name="appOrderID"
-        )
+            str(app_order_id if app_order_id is not None else ""),
+            field_name="appOrderID",
+        ).strip()
         if not oid_str:
             raise ContractError("[IIFL] modify_order requires non-empty app_order_id")
         if (
@@ -1278,7 +1285,12 @@ class IiflRequestDataStock(IiflRequestData):
         **kwargs: Any,
     ) -> RequestData:
         """Call official `DELETE /interactive/orders?appOrderID=<id>&orderUniqueIdentifier=...`."""
-        oid_str = validate_no_control_chars(str(order_id or "").strip(), field_name="appOrderID")
+        if isinstance(order_id, bool):
+            raise ContractError("[IIFL] appOrderID must not be a boolean")
+        oid_str = validate_no_control_chars(
+            str(order_id if order_id is not None else ""),
+            field_name="appOrderID",
+        ).strip()
         if not oid_str:
             raise ContractError("[IIFL] cancel_order requires a non-empty appOrderID")
         params: dict[str, Any] = {
@@ -1310,7 +1322,12 @@ class IiflRequestDataStock(IiflRequestData):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        oid_str = validate_no_control_chars(str(order_id or "").strip(), field_name="appOrderID")
+        if isinstance(order_id, bool):
+            raise ContractError("[IIFL] appOrderID must not be a boolean")
+        oid_str = validate_no_control_chars(
+            str(order_id if order_id is not None else ""),
+            field_name="appOrderID",
+        ).strip()
         if not oid_str:
             raise ContractError("[IIFL] cancel_order requires a non-empty appOrderID")
         params: dict[str, Any] = {
@@ -1387,8 +1404,9 @@ class IiflRequestDataStock(IiflRequestData):
         if isinstance(app_order_id, bool):
             raise ContractError("[IIFL] boEntryOrderId must not be a boolean")
         oid_str = validate_no_control_chars(
-            str(app_order_id or "").strip(), field_name="boEntryOrderId"
-        )
+            str(app_order_id if app_order_id is not None else ""),
+            field_name="boEntryOrderId",
+        ).strip()
         if not oid_str:
             raise ContractError("[IIFL] cancel_bracket_order requires non-empty app_order_id")
         params = {"boEntryOrderId": oid_str, **self._dealer_client_params(client_id)}
@@ -1420,8 +1438,9 @@ class IiflRequestDataStock(IiflRequestData):
         if isinstance(app_order_id, bool):
             raise ContractError("[IIFL] appOrderID must not be a boolean")
         oid_str = validate_no_control_chars(
-            str(app_order_id or "").strip(), field_name="appOrderID"
-        )
+            str(app_order_id if app_order_id is not None else ""),
+            field_name="appOrderID",
+        ).strip()
         if not oid_str:
             raise ContractError("[IIFL] exit_cover_order requires non-empty app_order_id")
         oid_wire: int | str = int(oid_str) if oid_str.isdigit() else oid_str
@@ -1440,13 +1459,17 @@ class IiflRequestDataStock(IiflRequestData):
         extra_data: Mapping[str, Any] | None = None,
     ) -> RequestData:
         """Call official `GET /interactive/orders` (Order Book or Order History)."""
+        if isinstance(app_order_id, bool):
+            raise ContractError("[IIFL] appOrderID must not be a boolean")
         params: dict[str, Any] = {**self._dealer_client_params(client_id)}
         target_oid: str | None = None
-        if app_order_id is not None and str(app_order_id).strip():
-            target_oid = validate_no_control_chars(
-                str(app_order_id).strip(), field_name="appOrderID"
-            )
-            params["appOrderID"] = target_oid
+        if app_order_id is not None:
+            checked_oid = validate_no_control_chars(
+                str(app_order_id), field_name="appOrderID"
+            ).strip()
+            if checked_oid:
+                target_oid = checked_oid
+                params["appOrderID"] = target_oid
         return self.request(
             "get_orders",
             params=params or None,

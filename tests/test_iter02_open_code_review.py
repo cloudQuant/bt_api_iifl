@@ -414,3 +414,80 @@ def test_ocr02_paper_partial_fill_stop_margin_stateful_stop_limit_ioc_fok_and_bo
     finally:
         driver.close()
 
+
+def test_ocr03_pre_strip_control_chars_ip_endpoint_guards_and_raw_decode_errors() -> None:
+    from urllib.parse import urlunparse
+
+    from bt_api_base.error import UnifiedErrorCode
+    from bt_api_base.exceptions import RequestFailedError
+
+    from bt_api_iifl.auth import (
+        build_hostlookup_payload,
+        build_thirdparty_login_url,
+        build_xts_login_payload,
+        extract_iifl_credentials,
+        normalize_raw_xts_token,
+    )
+    from bt_api_iifl.environment import parse_iifl_environment, validate_environment_url
+    from bt_api_iifl.errors import extract_iifl_error_from_exception
+
+    # 1. Trailing/leading CR/LF/TAB must NOT be silently stripped before control-char rejection
+    with pytest.raises(ContractError):
+        normalize_raw_xts_token("tok_abc\r\n")
+    with pytest.raises(ContractError):
+        extract_iifl_credentials({"api_key": "key123\n", "api_secret": "sec123"})
+    binding = extract_iifl_credentials({"api_key": "k1", "api_secret": "s1"})
+    with pytest.raises(ContractError):
+        build_xts_login_payload(binding, source="WEBAPI\r")
+    with pytest.raises(ContractError):
+        build_hostlookup_payload(binding, access_password="pwd\t")
+    cb_url = urlunparse(("https", "localhost:8443", "/cb", "", "", ""))
+    with pytest.raises(ContractError):
+        build_thirdparty_login_url("app\n", cb_url)
+    with pytest.raises(ContractError):
+        parse_iifl_environment("live\n")
+
+    feed = build_golden_mock_feed()
+    try:
+        with pytest.raises(ContractError):
+            feed.search_instruments("RELIANCE\r\n")
+        with pytest.raises(ContractError):
+            feed.cancel_order("NSECM:RELIANCE-EQ", "1200048109\n")
+        with pytest.raises(ContractError):
+            feed.get_order_book(app_order_id="1200048109\r")
+        with pytest.raises(ContractError):
+            feed.get_profile(client_id="IIFL0001\n")
+    finally:
+        asyncio.run(feed.aclose())
+
+    # 2. Raw IP literals forbidden in live; non-loopback private/link-local IPs forbidden everywhere
+    live_loopback = urlunparse(("https", "127.0.0.1:8443", "", "", "", ""))
+    link_local = urlunparse(("https", "169.254.169.254", "", "", "", ""))
+    private_lan = urlunparse(("https", "192.168.1.25:8443", "", "", "", ""))
+    ipv6_loopback = urlunparse(("http", "[::1]:9001", "", "", "", ""))
+    trailing_crlf_url = urlunparse(("https", "mock.iifl.local", "", "", "", "")) + "\r\n"
+
+    with pytest.raises(ContractError):
+        validate_environment_url("live", live_loopback)
+    with pytest.raises(ContractError):
+        validate_environment_url("live", link_local)
+    with pytest.raises(ContractError):
+        validate_environment_url("paper", link_local)
+    with pytest.raises(ContractError):
+        validate_environment_url("paper", private_lan)
+    with pytest.raises(ContractError):
+        validate_environment_url("paper", trailing_crlf_url)
+    assert validate_environment_url("paper", ipv6_loopback) == ipv6_loopback
+
+    # 3. extract_iifl_error_from_exception parses JSON envelope followed by trailing status text
+    exc = RequestFailedError(
+        'HTTP 401 [context={invalid}] {"type":"error","code":"e-session-0001",'
+        '"description":"Invalid Token"} (retries=0, status=401)'
+    )
+    classified = extract_iifl_error_from_exception(exc)
+    assert classified is not None
+    assert classified.code == "e-session-0001"
+    assert classified.unified_code == UnifiedErrorCode.SESSION_EXPIRED
+    assert classified.is_auth_error is True
+
+
