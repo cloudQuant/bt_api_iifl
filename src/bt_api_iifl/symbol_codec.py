@@ -126,10 +126,6 @@ def register_iifl_instrument_token(
     return canon
 
 
-for _seg, _body, _tok, _tick, _lot, _max_q in _DEFAULT_INSTRUMENTS:
-    register_iifl_instrument_token(_seg, _body, _tok)
-
-
 def normalize_xts_segment(raw_segment: str | int) -> tuple[str, int]:
     """Normalize an XTS segment name or integer ID into `(segment_name, segment_id)`."""
     if isinstance(raw_segment, int) and not isinstance(raw_segment, bool):
@@ -172,6 +168,10 @@ def normalize_xts_segment(raw_segment: str | int) -> tuple[str, int]:
         f"[IIFL] Unsupported exchangeSegment {raw_segment!r}; "
         f"expected one of {sorted(VALID_IIFL_SEGMENTS)}"
     )
+
+
+for _seg, _body, _tok, _tick, _lot, _max_q in _DEFAULT_INSTRUMENTS:
+    register_iifl_instrument_token(_seg, _body, _tok)
 
 
 def _is_derivative_body(body: str) -> bool:

@@ -1,0 +1,9 @@
+{
+  "type": "success",
+  "code": "s-response-0001",
+  "description": "Host lookup successful",
+  "result": {
+    "uniqueKey": "IIFL_XTS_PROD_KEY_01",
+    "connectionString": "https://ttblaze.iifl.com"
+  }
+}

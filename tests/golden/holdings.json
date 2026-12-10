@@ -1,0 +1,28 @@
+{
+  "type": "success",
+  "code": "s-user-0001",
+  "description": "Holdings retrieved successfully",
+  "result": {
+    "ClientId": "IIFL0001",
+    "RMSHoldings": {
+      "Holdings": {
+        "INE062A01020": {
+          "ISIN": "INE062A01020",
+          "TradingSymbol": "SBIN-EQ",
+          "RMSHoldingId": 1,
+          "ClientId": "IIFL0001",
+          "ExchangeNSEInstrumentId": 3045,
+          "ExchangeBSEInstrumentId": 500112,
+          "ExchangeMSEIInstrumentId": 0,
+          "HoldingType": 2,
+          "HoldingQuantity": 30,
+          "CollateralQuantity": 10,
+          "BuyAvgPrice": 795.50,
+          "LastTradedPrice": 842.55,
+          "UnrealizedMTM": 1411.50,
+          "Haircut": 15
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "session_expired": {
+    "type": "error",
+    "code": "e-session-0001",
+    "description": "Invalid Token"
+  },
+  "untrusted_ip": {
+    "type": "error",
+    "code": "e-user-0013",
+    "description": "Request IP is not registered in trusted IPs on IIFL XTS dashboard"
+  },
+  "margin_shortfall": {
+    "type": "error",
+    "code": "e-rms-0001",
+    "description": "RMS: Margin Shortfall for order placement"
+  },
+  "order_not_found": {
+    "type": "error",
+    "code": "e-order-0002",
+    "description": "Invalid AppOrderID: order not found"
+  },
+  "gateway_timeout_ambiguous": {
+    "type": "error",
+    "code": "e-gateway-timeout",
+    "description": "OMS gateway timeout without acknowledgement"
+  }
+}

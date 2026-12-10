@@ -1,0 +1,14 @@
+{
+  "type": "success",
+  "code": "s-user-0001",
+  "description": "Success",
+  "result": {
+    "ClientId": "IIFL0001",
+    "ClientName": "DEMO TRADER",
+    "EmailId": "demo@example.com",
+    "MobileNo": "9999900000",
+    "PAN": "ABCDE1234F",
+    "IsInvestorClient": true,
+    "ExchangeSegments": ["NSECM", "NSEFO", "BSECM", "MCXFO"]
+  }
+}

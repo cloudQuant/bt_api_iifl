@@ -1,0 +1,18 @@
+{
+  "type": "sucess",
+  "code": "s-user-0001",
+  "description": "Valid User",
+  "result": {
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJJSUZMMDAwMSIsImV4cCI6NDEwMjQ0NDgwMH0.sig_interactive_demo",
+    "userID": "IIFL0001",
+    "isInvestorClient": true,
+    "isOneTouchUser": false,
+    "clientCodes": ["IIFL0001"],
+    "exchangeSegmentArray": [
+      {"key": "NSECM", "value": "NSECM"},
+      {"key": "NSEFO", "value": "NSEFO"},
+      {"key": "BSECM", "value": "BSECM"},
+      {"key": "MCXFO", "value": "MCXFO"}
+    ]
+  }
+}

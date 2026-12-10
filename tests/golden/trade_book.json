@@ -1,0 +1,36 @@
+{
+  "type": "success",
+  "code": "s-user-0001",
+  "description": "Trades retrieved successfully",
+  "result": [
+    {
+      "LoginID": "IIFL0001",
+      "ClientID": "IIFL0001",
+      "AppOrderID": 1200043152,
+      "OrderReferenceID": "",
+      "GeneratedBy": "TWSAPI",
+      "ExchangeOrderID": "1005239196374299",
+      "OrderCategoryType": "NORMAL",
+      "ExchangeSegment": "NSECM",
+      "ExchangeInstrumentID": 3045,
+      "TradingSymbol": "SBIN-EQ",
+      "OrderSide": "SELL",
+      "OrderType": "Market",
+      "ProductType": "MIS",
+      "TimeInForce": "DAY",
+      "OrderPrice": 0,
+      "OrderQuantity": 15,
+      "OrderStopPrice": 0,
+      "OrderStatus": "Filled",
+      "OrderAverageTradedPrice": 842.55,
+      "LeavesQuantity": 0,
+      "CumulativeQuantity": 15,
+      "LastTradedPrice": 842.55,
+      "LastTradedQuantity": 15,
+      "LastExecutionTransactTime": "10-12-2026 09:25:10",
+      "ExecutionID": "1320599196383056",
+      "OrderUniqueIdentifier": "stratBeta02",
+      "MessageCode": 9005
+    }
+  ]
+}

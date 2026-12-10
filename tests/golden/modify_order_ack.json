@@ -1,0 +1,10 @@
+{
+  "type": "success",
+  "code": "s-user-0001",
+  "description": "Request sent",
+  "result": {
+    "AppOrderID": 1200043151,
+    "OrderUniqueIdentifier": "stratAlpha01",
+    "ClientID": "IIFL0001"
+  }
+}

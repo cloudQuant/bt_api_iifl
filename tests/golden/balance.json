@@ -1,0 +1,23 @@
+{
+  "type": "success",
+  "code": "s-user-0001",
+  "description": "Success",
+  "result": {
+    "BalanceList": [
+      {
+        "limitHeader": "ALL|ALL|ALL",
+        "limitObject": {
+          "RMSSubLimits": {
+            "cashAvailable": "250000.25",
+            "collateral": "150000.25",
+            "marginUtilized": "50000.25",
+            "netMarginAvailable": "350000.25",
+            "mtm": "1250.50",
+            "unrealizedMTM": "1250.50",
+            "realizedMTM": "420.00"
+          }
+        }
+      }
+    ]
+  }
+}

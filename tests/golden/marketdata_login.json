@@ -1,0 +1,10 @@
+{
+  "type": "success",
+  "code": "e-login-0000",
+  "description": "User was logged in successfully.",
+  "result": {
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJJSUZMMDAwMV9NRCIsImV4cCI6NDEwMjQ0NDgwMH0.sig_marketdata_demo",
+    "userID": "IIFL0001",
+    "appVersion": "5.0.10"
+  }
+}

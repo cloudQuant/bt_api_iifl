@@ -1,0 +1,50 @@
+{
+  "type": "success",
+  "code": "s-user-0001",
+  "description": "Positions retrieved successfully",
+  "result": {
+    "positionList": [
+      {
+        "AccountID": "IIFL0001",
+        "TradingSymbol": "RELIANCE-EQ",
+        "ExchangeSegment": "NSECM",
+        "ExchangeInstrumentId": 2885,
+        "ProductType": "NRML",
+        "Marketlot": 1,
+        "Multiplier": 1,
+        "BuyAveragePrice": "1275.00",
+        "SellAveragePrice": "0.00",
+        "OpenBuyQuantity": 20,
+        "OpenSellQuantity": 0,
+        "Quantity": 20,
+        "BuyAmount": "25500.00",
+        "SellAmount": "0.00",
+        "NetAmount": "-25500.00",
+        "UnrealizedMTM": "210.00",
+        "RealizedMTM": "0.00",
+        "MTM": "210.00",
+        "BEP": "1275.00",
+        "LastTradedPrice": "1285.50"
+      },
+      {
+        "AccountID": "IIFL0001",
+        "TradingSymbol": "NIFTY26DECFUT",
+        "ExchangeSegment": "NSEFO",
+        "ExchangeInstrumentId": 54120,
+        "ProductType": "MIS",
+        "Marketlot": 75,
+        "Multiplier": 1,
+        "BuyAveragePrice": "0.00",
+        "SellAveragePrice": "24550.00",
+        "OpenBuyQuantity": 0,
+        "OpenSellQuantity": 75,
+        "Quantity": -75,
+        "UnrealizedMTM": "1875.00",
+        "RealizedMTM": "0.00",
+        "MTM": "1875.00",
+        "BEP": "24550.00",
+        "LastTradedPrice": "24525.00"
+      }
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "type": "success",
+  "code": "s-quotes-0001",
+  "description": "Get quotes successfully!",
+  "result": {
+    "mdp": 1502,
+    "quoteList": [
+      {"exchangeSegment": 1, "exchangeInstrumentID": 2885}
+    ],
+    "listQuotes": [
+      "{\"MessageCode\":1502,\"MessageVersion\":4,\"ExchangeSegment\":1,\"ExchangeInstrumentID\":2885,\"ExchangeTimeStamp\":1733802360,\"Touchline\":{\"BidInfo\":{\"Size\":450,\"Price\":1285.45,\"TotalOrders\":6,\"BuyBackMarketMaker\":0},\"AskInfo\":{\"Size\":320,\"Price\":1285.55,\"TotalOrders\":4,\"BuyBackMarketMaker\":0},\"LastTradedPrice\":1285.50,\"LastTradedQunatity\":25,\"TotalBuyQuantity\":142500,\"TotalSellQuantity\":158300,\"TotalTradedQuantity\":3452100,\"AverageTradedPrice\":1283.40,\"LastTradedTime\":1733802360,\"LastUpdateTime\":1733802360,\"PercentChange\":0.82,\"Open\":1278.00,\"High\":1292.00,\"Low\":1275.50,\"Close\":1275.05},\"Bids\":[{\"Size\":450,\"Price\":1285.45,\"TotalOrders\":6},{\"Size\":800,\"Price\":1285.40,\"TotalOrders\":9},{\"Size\":1200,\"Price\":1285.35,\"TotalOrders\":12},{\"Size\":600,\"Price\":1285.30,\"TotalOrders\":5},{\"Size\":950,\"Price\":1285.25,\"TotalOrders\":8}],\"Asks\":[{\"Size\":320,\"Price\":1285.55,\"TotalOrders\":4},{\"Size\":710,\"Price\":1285.60,\"TotalOrders\":7},{\"Size\":1100,\"Price\":1285.65,\"TotalOrders\":10},{\"Size\":540,\"Price\":1285.70,\"TotalOrders\":6},{\"Size\":880,\"Price\":1285.75,\"TotalOrders\":9}]}"
+    ]
+  }
+}

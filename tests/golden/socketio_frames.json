@@ -1,0 +1,78 @@
+{
+  "interactive_order": {
+    "LoginID": "IIFL0001",
+    "ClientID": "IIFL0001",
+    "AppOrderID": 1200043151,
+    "ExchangeOrderID": "1005239196374108",
+    "ExchangeSegment": "NSECM",
+    "ExchangeInstrumentID": 2885,
+    "TradingSymbol": "RELIANCE-EQ",
+    "OrderSide": "BUY",
+    "OrderType": "Limit",
+    "ProductType": "NRML",
+    "TimeInForce": "DAY",
+    "OrderPrice": 1280.00,
+    "OrderQuantity": 10,
+    "OrderStopPrice": 0,
+    "OrderStatus": "Open",
+    "OrderAverageTradedPrice": "",
+    "LeavesQuantity": 10,
+    "CumulativeQuantity": 0,
+    "LastUpdateDateTime": "10-12-2026 09:20:17",
+    "OrderUniqueIdentifier": "stratAlpha01"
+  },
+  "interactive_trade": {
+    "LoginID": "IIFL0001",
+    "ClientID": "IIFL0001",
+    "AppOrderID": 1200043151,
+    "ExchangeOrderID": "1005239196374108",
+    "ExchangeSegment": "NSECM",
+    "ExchangeInstrumentID": 2885,
+    "TradingSymbol": "RELIANCE-EQ",
+    "OrderSide": "BUY",
+    "ProductType": "NRML",
+    "LastTradedPrice": 1280.00,
+    "LastTradedQuantity": 10,
+    "LastExecutionTransactTime": "10-12-2026 09:21:05",
+    "ExecutionID": "1320599196389901",
+    "OrderUniqueIdentifier": "stratAlpha01"
+  },
+  "interactive_position": {
+    "AccountID": "IIFL0001",
+    "TradingSymbol": "RELIANCE-EQ",
+    "ExchangeSegment": "NSECM",
+    "ExchangeInstrumentId": 2885,
+    "ProductType": "NRML",
+    "BuyAveragePrice": "1280.00",
+    "Quantity": 10,
+    "UnrealizedMTM": "55.00",
+    "LastTradedPrice": "1285.50"
+  },
+  "market_1501_touchline_str": "{\"MessageCode\":1501,\"ExchangeSegment\":1,\"ExchangeInstrumentID\":2885,\"ExchangeTimeStamp\":1733802400,\"Touchline\":{\"BidInfo\":{\"Size\":500,\"Price\":1285.50,\"TotalOrders\":5},\"AskInfo\":{\"Size\":400,\"Price\":1285.60,\"TotalOrders\":4},\"LastTradedPrice\":1285.55,\"LastTradedQunatity\":10,\"TotalTradedQuantity\":3452900,\"LastUpdateTime\":1733802400}}",
+  "market_1502_depth": {
+    "MessageCode": 1502,
+    "ExchangeSegment": 1,
+    "ExchangeInstrumentID": 2885,
+    "ExchangeTimeStamp": 1733802405,
+    "Bids": [
+      {"Size": 500, "Price": 1285.50, "TotalOrders": 5},
+      {"Size": 800, "Price": 1285.45, "TotalOrders": 8}
+    ],
+    "Asks": [
+      {"Size": 400, "Price": 1285.60, "TotalOrders": 4},
+      {"Size": 750, "Price": 1285.65, "TotalOrders": 7}
+    ]
+  },
+  "market_1505_candle": {
+    "MessageCode": 1505,
+    "ExchangeSegment": 1,
+    "ExchangeInstrumentID": 2885,
+    "BarTime": 1733802420,
+    "Open": 1285.50,
+    "High": 1287.00,
+    "Low": 1285.00,
+    "Close": 1286.75,
+    "BarVolume": 18400,
+    "OpenInterest": 0
+  }
+}

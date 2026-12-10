@@ -1,0 +1,10 @@
+{
+  "type": "success",
+  "code": "s-instrument-0002",
+  "description": "Data found",
+  "result": {
+    "exchangeSegment": "1",
+    "exchangeInstrumentID": "2885",
+    "dataReponse": "1733802300|1280.00|1290.50|1278.00|1285.50|45200|0|,1733802360|1285.50|1292.00|1284.25|1289.75|31800|0|"
+  }
+}
