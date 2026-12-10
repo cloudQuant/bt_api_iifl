@@ -30,6 +30,7 @@ from bt_api_base.contracts.models import (
     OrderSnapshot,
     OrderType,
     PositionSnapshot,
+    QuantityUnit,
     TickerSnapshot,
 )
 from bt_api_base.contracts.plugins import RouteDescriptor
@@ -42,6 +43,7 @@ from bt_api_base.contracts.write_safety import (
 
 from bt_api_iifl.feeds.stock import VALID_IIFL_PRODUCT_TYPES
 from bt_api_iifl.normalization import (
+    ALLOWED_IIFL_QUANTITY_UNITS,
     derive_xts_order_unique_id,
     resolve_iifl_order_qty,
     validate_iifl_quantity_unit,
@@ -103,6 +105,19 @@ class IiflPaperExecutionMixin:
             }
         return self._paper_balances[account_id]
 
+    def _to_wire_shares(
+        self,
+        symbol: str,
+        qty: Decimal,
+        quantity_unit: QuantityUnit | str,
+    ) -> Decimal:
+        """Normalize order quantity into canonical share/contract units via `spec.lot_size`."""
+        if str(quantity_unit) != "lots":
+            return qty
+        spec = self.get_instrument_spec(symbol)
+        lot_size = spec.lot_size if spec.lot_size > Decimal("0") else Decimal("1")
+        return qty * lot_size
+
     def _release_paper_order_lock_locked(self, order_id: str) -> None:
         locked_entry = self._paper_locked_by_oid.pop(order_id, None)
         if locked_entry is None:
@@ -123,7 +138,8 @@ class IiflPaperExecutionMixin:
     ) -> tuple[OrderSnapshot, FillSnapshot, PositionSnapshot]:
         self._paper_seq += 1
         bal = self._ensure_paper_account_locked(order.account_id)
-        notional = (fill_price * fill_qty).quantize(Decimal("0.01"))
+        wire_fill_qty = self._to_wire_shares(order.symbol, fill_qty, order.quantity_unit)
+        notional = (fill_price * wire_fill_qty).quantize(Decimal("0.01"))
 
         if order.side == OrderSide.BUY:
             locked_entry = self._paper_locked_by_oid.pop(order.order_id, None)
@@ -143,12 +159,17 @@ class IiflPaperExecutionMixin:
         prev_avg = fill_price
         if existing_pos is not None:
             prev_avg = existing_pos.avg_entry_price or fill_price
-            signed_existing = (
-                existing_pos.quantity
-                if existing_pos.position_side != "SHORT"
-                else -existing_pos.quantity
+            existing_shares = self._to_wire_shares(
+                order.symbol,
+                existing_pos.quantity,
+                existing_pos.quantity_unit,
             )
-        delta = fill_qty if order.side == OrderSide.BUY else -fill_qty
+            signed_existing = (
+                existing_shares
+                if existing_pos.position_side != "SHORT"
+                else -existing_shares
+            )
+        delta = wire_fill_qty if order.side == OrderSide.BUY else -wire_fill_qty
         new_signed = signed_existing + delta
 
         if new_signed == Decimal("0"):
@@ -170,7 +191,7 @@ class IiflPaperExecutionMixin:
             symbol=order.symbol,
             position_side=new_side,  # type: ignore[arg-type]
             quantity=abs(new_signed),
-            quantity_unit=order.quantity_unit,
+            quantity_unit="shares",
             avg_entry_price=new_avg if new_signed != Decimal("0") else None,
             mark_price=fill_price,
             unrealized_pnl=Decimal("0"),
@@ -358,6 +379,28 @@ class IiflPaperExecutionMixin:
                 error_message=str(exc),
             )
 
+        if request.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
+            request.price is None or request.price <= Decimal("0")
+        ):
+            return WriteOutcome(
+                status=WriteStatus.DEFINITE_REJECT,
+                intent_id=grant.intent_id,
+                route=self.descriptor.route_key,
+                native_identity=native_id,
+                error_code="e-request-0001",
+                error_message=f"{request.order_type.value} order requires price > 0",
+            )
+        if request.order_type in {OrderType.STOP_MARKET, OrderType.STOP_LIMIT} and (
+            request.stop_price is None or request.stop_price <= Decimal("0")
+        ):
+            return WriteOutcome(
+                status=WriteStatus.DEFINITE_REJECT,
+                intent_id=grant.intent_id,
+                route=self.descriptor.route_key,
+                native_identity=native_id,
+                error_code="e-request-0001",
+                error_message=f"{request.order_type.value} order requires stop_price > 0",
+            )
         if request.price is not None and (request.price % spec.tick_size) != Decimal("0"):
             return WriteOutcome(
                 status=WriteStatus.DEFINITE_REJECT,
@@ -380,8 +423,19 @@ class IiflPaperExecutionMixin:
             )
 
         with self._lock:
-            self._paper_seq += 1
-            oid = f"PAPER-{self._paper_seq:08d}"
+            existing_oid = self._paper_order_id_by_coid.get((native_id.account_id, coid))
+            if existing_oid is not None:
+                existing_ord = self._paper_orders.get(existing_oid)
+                if existing_ord is not None and existing_ord.status in ACTIVE_PAPER_STATUSES:
+                    return WriteOutcome(
+                        status=WriteStatus.DEFINITE_REJECT,
+                        intent_id=grant.intent_id,
+                        route=self.descriptor.route_key,
+                        native_identity=native_id,
+                        error_code="e-order-0001",
+                        error_message=f"Duplicate active client_order_id {coid!r}",
+                    )
+
             now_utc = datetime.now(UTC)
             bal = self._ensure_paper_account_locked(native_id.account_id)
             eff_qty = wire_qty_dec if request.quantity_unit != "lots" else request.quantity
@@ -398,9 +452,10 @@ class IiflPaperExecutionMixin:
                 else:
                     est_px = Decimal(DEFAULT_PAPER_REF_PRICES_INR.get(canon, "100.00"))
 
+            required_lock: Decimal | None = None
             if request.side == OrderSide.BUY and est_px is not None:
-                required = (est_px * wire_qty_dec).quantize(Decimal("0.01"))
-                if bal["free"] < required:
+                required_lock = (est_px * wire_qty_dec).quantize(Decimal("0.01"))
+                if bal["free"] < required_lock:
                     return WriteOutcome(
                         status=WriteStatus.DEFINITE_REJECT,
                         intent_id=grant.intent_id,
@@ -408,12 +463,16 @@ class IiflPaperExecutionMixin:
                         native_identity=native_id,
                         error_code="e-rms-0001",
                         error_message=(
-                            f"Insufficient paper INR margin: free={bal['free']} < {required}"
+                            f"Insufficient paper INR margin: free={bal['free']} < {required_lock}"
                         ),
                     )
-                bal["free"] -= required
-                bal["locked"] += required
-                self._paper_locked_by_oid[oid] = (native_id.account_id, required)
+
+            self._paper_seq += 1
+            oid = f"PAPER-{self._paper_seq:08d}"
+            if required_lock is not None:
+                bal["free"] -= required_lock
+                bal["locked"] += required_lock
+                self._paper_locked_by_oid[oid] = (native_id.account_id, required_lock)
 
             ext_out: dict[str, Any] = {
                 "exchange": "IIFL",
@@ -499,6 +558,7 @@ class IiflPaperExecutionMixin:
         native_id: NativeOrderIdentity,
         request: AmendOrderRequest,
     ) -> WriteOutcome:
+        fill_ev: FillSnapshot | None = None
         with self._lock:
             oid = request.order_id or self._paper_order_id_by_coid.get(
                 (native_id.account_id, request.client_order_id or "")
@@ -525,11 +585,77 @@ class IiflPaperExecutionMixin:
                     ),
                 )
 
+            q_unit: QuantityUnit = (
+                request.quantity_unit
+                if request.quantity_unit is not None
+                else existing.quantity_unit
+            )
+            if q_unit not in ALLOWED_IIFL_QUANTITY_UNITS:
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="e-request-0001",
+                    error_message=f"Unsupported quantity_unit {q_unit!r}",
+                )
+
             new_px = request.new_price if request.new_price is not None else existing.price
             new_qty = (
                 request.new_quantity if request.new_quantity is not None else existing.quantity
             )
+            if new_qty <= Decimal("0") or new_qty != new_qty.to_integral_value():
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="e-request-0001",
+                    error_message=f"Amended quantity must be a positive integer, got {new_qty}",
+                )
+            if existing.order_type in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
+                new_px is None or new_px <= Decimal("0")
+            ):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="e-request-0001",
+                    error_message=f"Amended {existing.order_type.value} price must be > 0",
+                )
+
             spec = self.get_instrument_spec(existing.symbol)
+            lot_size = spec.lot_size if spec.lot_size > Decimal("0") else Decimal("1")
+            wire_new_qty = (new_qty * lot_size) if q_unit == "lots" else new_qty
+            wire_filled_qty = self._to_wire_shares(
+                existing.symbol,
+                existing.filled_quantity,
+                existing.quantity_unit,
+            )
+
+            if (wire_new_qty % lot_size) != Decimal("0"):
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="e-request-0001",
+                    error_message=(
+                        f"Amended quantity {wire_new_qty} is not a multiple of LotSize {lot_size}"
+                    ),
+                )
+            if wire_new_qty < wire_filled_qty:
+                return WriteOutcome(
+                    status=WriteStatus.DEFINITE_REJECT,
+                    intent_id=grant.intent_id,
+                    route=self.descriptor.route_key,
+                    native_identity=native_id,
+                    error_code="e-request-0001",
+                    error_message=(
+                        f"Amended quantity {wire_new_qty} cannot be < filled {wire_filled_qty}"
+                    ),
+                )
             if new_px is not None and (new_px % spec.tick_size) != Decimal("0"):
                 return WriteOutcome(
                     status=WriteStatus.DEFINITE_REJECT,
@@ -541,21 +667,25 @@ class IiflPaperExecutionMixin:
                         f"Amended price {new_px} not aligned to TickSize {spec.tick_size}"
                     ),
                 )
-            if spec.max_qty is not None and new_qty > spec.max_qty:
+            if spec.max_qty is not None and wire_new_qty > spec.max_qty:
                 return WriteOutcome(
                     status=WriteStatus.DEFINITE_REJECT,
                     intent_id=grant.intent_id,
                     route=self.descriptor.route_key,
                     native_identity=native_id,
                     error_code="e-request-0001",
-                    error_message=f"Amended quantity {new_qty} exceeds FreezeQty {spec.max_qty}",
+                    error_message=(
+                        f"Amended quantity {wire_new_qty} exceeds FreezeQty {spec.max_qty}"
+                    ),
                 )
 
+            # ATOMIC margin check BEFORE mutating existing order lock
             if existing.side == OrderSide.BUY and new_px is not None:
-                self._release_paper_order_lock_locked(existing.order_id)
                 bal = self._ensure_paper_account_locked(existing.account_id)
-                required = (new_px * new_qty).quantize(Decimal("0.01"))
-                if bal["free"] < required:
+                prev_entry = self._paper_locked_by_oid.get(existing.order_id)
+                prev_locked = prev_entry[1] if prev_entry is not None else Decimal("0")
+                required = (new_px * wire_new_qty).quantize(Decimal("0.01"))
+                if (bal["free"] + prev_locked) < required:
                     return WriteOutcome(
                         status=WriteStatus.DEFINITE_REJECT,
                         intent_id=grant.intent_id,
@@ -564,10 +694,12 @@ class IiflPaperExecutionMixin:
                         error_code="e-rms-0001",
                         error_message="Insufficient paper INR margin for amended order",
                     )
-                bal["free"] -= required
-                bal["locked"] += required
+                release = min(bal["locked"], prev_locked)
+                bal["locked"] = bal["locked"] - release + required
+                bal["free"] = bal["free"] + release - required
                 self._paper_locked_by_oid[existing.order_id] = (existing.account_id, required)
 
+            now_utc = datetime.now(UTC)
             amended = OrderSnapshot(
                 route=existing.route,
                 account_id=existing.account_id,
@@ -579,19 +711,48 @@ class IiflPaperExecutionMixin:
                 status=existing.status,
                 quantity=new_qty,
                 filled_quantity=existing.filled_quantity,
-                quantity_unit=(
-                    request.quantity_unit
-                    if request.quantity_unit is not None
-                    else existing.quantity_unit
-                ),
+                quantity_unit=q_unit,
                 price=new_px,
                 avg_fill_price=existing.avg_fill_price,
                 position_effect=existing.position_effect,
                 strategy_id=existing.strategy_id,
-                updated_at_utc=datetime.now(UTC),
+                updated_at_utc=now_utc,
                 venue_extensions=dict(existing.venue_extensions),
             )
             self._paper_orders[amended.order_id] = amended
+
+            seeded_tk = self._tickers.get(amended.symbol)
+            am_px = amended.price
+            if (
+                seeded_tk is not None
+                and amended.order_type == OrderType.LIMIT
+                and am_px is not None
+            ):
+                ask_px = seeded_tk.ask_price or seeded_tk.last_price
+                bid_px = seeded_tk.bid_price or seeded_tk.last_price
+                if amended.side == OrderSide.BUY and ask_px is not None and am_px >= ask_px:
+                    amended, fill_ev, _ = self._apply_paper_fill_locked(
+                        order=amended,
+                        fill_price=min(am_px, ask_px),
+                        fill_qty=amended.quantity,
+                        now_utc=now_utc,
+                    )
+                elif (
+                    amended.side == OrderSide.SELL
+                    and bid_px is not None
+                    and am_px <= bid_px
+                ):
+                    amended, fill_ev, _ = self._apply_paper_fill_locked(
+                        order=amended,
+                        fill_price=max(am_px, bid_px),
+                        fill_qty=amended.quantity,
+                        now_utc=now_utc,
+                    )
+
+        if fill_ev is not None:
+            self._emit_event(
+                strategy_scope=fill_ev.strategy_id, payload=fill_ev, allow_coalesce=False
+            )
         return WriteOutcome(
             status=WriteStatus.SENT,
             intent_id=grant.intent_id,
