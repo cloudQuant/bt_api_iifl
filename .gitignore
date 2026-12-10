@@ -1,8 +1,27 @@
 __pycache__/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 *.egg-info/
 build/
 dist/
 .venv/
 venv/
+.DS_Store
+
+# Credentials, keys & local environment files
+.env
+.env.*
+.secrets*
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*.json
+*secret*.env
+*secret*.txt
+*secret*.yaml
+*secret*.yml
+*credentials*.json

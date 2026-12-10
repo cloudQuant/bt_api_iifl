@@ -784,3 +784,60 @@ def test_bhs07_container_freeze_multidepth_borrowed_feed_and_dealer_routing() ->
     finally:
         feed.disconnect()
 
+
+def test_bhs08_payload_bounds_streaming_ohlc_and_gitignore_hygiene() -> None:
+    from pathlib import Path
+
+    from bt_api_iifl.containers._helpers import decode_iifl_json
+    from bt_api_iifl.instrument_rules import parse_xts_master_pipe_lines
+    from bt_api_iifl.normalization import parse_xts_ohlc_data_response
+
+    # 1. decode_iifl_json rejects oversized str/bytes and invalid UTF-8 cleanly
+    with pytest.raises(MalformedPayloadError):
+        decode_iifl_json(b"{" + b" " * 128 + b"}", container_name="Test", max_bytes=64)
+    with pytest.raises(MalformedPayloadError):
+        decode_iifl_json("{" + " " * 128 + "}", container_name="Test", max_bytes=64)
+    with pytest.raises(MalformedPayloadError):
+        decode_iifl_json(b"\xff\xfe", container_name="Test")
+
+    # 2. Streaming OHLC parsing preserves multi-line + comma candles & enforces bounds
+    sample_ohlc = (
+        "1733802300|1280|1285|1279|1284|1000|0|,1733802360|1284|1287|1283|1286|900|0|\n"
+        "1733802420|1286|1289|1285|1288|1100|0|"
+    )
+    parsed = parse_xts_ohlc_data_response(sample_ohlc, max_candles=3)
+    assert len(parsed) == 3
+    assert parsed[2][4] == "1288"
+    with pytest.raises(MalformedPayloadError):
+        parse_xts_ohlc_data_response(sample_ohlc, max_candles=2)
+    with pytest.raises(MalformedPayloadError):
+        parse_xts_ohlc_data_response(sample_ohlc, max_bytes=32)
+
+    # 3. Streaming Master dump parsing enforces max_rows & max_bytes
+    master_line = (
+        "NSECM|2885|8|RELIANCE|RELIANCE-EQ|EQ|RELIANCE-EQ|1100100002885|1415|1155|50000|0.05|1|1"
+    )
+    two_rows = f"{master_line}\n{master_line.replace('2885', '11536').replace('RELIANCE', 'TCS')}"
+    assert len(parse_xts_master_pipe_lines(two_rows, max_rows=2)) == 2
+    with pytest.raises(MalformedPayloadError):
+        parse_xts_master_pipe_lines(two_rows, max_rows=1)
+    with pytest.raises(MalformedPayloadError):
+        parse_xts_master_pipe_lines(two_rows, max_bytes=32)
+
+    # 4. Repository .gitignore covers secret/key/env & mypy/coverage patterns
+    gitignore_text = (Path(__file__).resolve().parents[1] / ".gitignore").read_text(
+        encoding="utf-8"
+    )
+    for required_pattern in (
+        ".env",
+        ".env.*",
+        "*.pem",
+        "*.key",
+        "*credentials*.json",
+        ".mypy_cache/",
+        ".coverage",
+        "htmlcov/",
+    ):
+        assert required_pattern in gitignore_text
+
+

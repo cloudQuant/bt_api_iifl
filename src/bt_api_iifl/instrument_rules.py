@@ -18,30 +18,49 @@ Official XTS pipe-delimited column layout:
 
 from __future__ import annotations
 
+import io
 from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from typing import Any, Literal
 
-from bt_api_base.contracts.errors import ContractError
+from bt_api_base.contracts.errors import ContractError, MalformedPayloadError
 from bt_api_base.contracts.models import InstrumentId, InstrumentSpec
 
-from bt_api_iifl.normalization import to_decimal
+from bt_api_iifl.normalization import MAX_XTS_TEXT_PAYLOAD_BYTES, to_decimal
 from bt_api_iifl.symbol_codec import (
     IiflSymbolCodec,
     normalize_xts_segment,
     register_iifl_instrument_token,
 )
 
+MAX_XTS_MASTER_ROWS = 500_000
+
 __all__ = [
+    "MAX_XTS_MASTER_ROWS",
     "parse_xts_master_pipe_lines",
     "project_iifl_instrument_rules",
 ]
 
 
-def parse_xts_master_pipe_lines(raw_text: str) -> list[dict[str, Any]]:
-    """Parse XTS pipe-delimited master dump text into structured dicts."""
+def parse_xts_master_pipe_lines(
+    raw_text: str,
+    *,
+    max_rows: int = MAX_XTS_MASTER_ROWS,
+    max_bytes: int = MAX_XTS_TEXT_PAYLOAD_BYTES,
+) -> list[dict[str, Any]]:
+    """Parse XTS pipe-delimited master dump text into structured dicts with DoS bounds."""
+    if max_rows <= 0 or max_bytes <= 0:
+        raise ContractError("[IIFL] Master payload bounds must be positive integers")
+    text = str(raw_text or "")
+    if len(text) > max_bytes or (
+        len(text) * 4 > max_bytes and len(text.encode("utf-8")) > max_bytes
+    ):
+        raise MalformedPayloadError(
+            f"[IIFL] XTS Master dump exceeds max_bytes limit ({max_bytes} bytes)"
+        )
+
     rows: list[dict[str, Any]] = []
-    for raw_line in str(raw_text or "").splitlines():
+    for raw_line in io.StringIO(text):
         line = raw_line.strip()
         if not line or "|" not in line:
             continue
@@ -52,6 +71,10 @@ def parse_xts_master_pipe_lines(raw_text: str) -> list[dict[str, Any]]:
         inst_id_str = cols[1]
         if not inst_id_str.isdigit():
             continue
+        if len(rows) >= max_rows:
+            raise MalformedPayloadError(
+                f"[IIFL] XTS Master dump exceeds max_rows limit ({max_rows})"
+            )
         name = cols[3]
         desc = cols[4]
         series = cols[5]

@@ -10,7 +10,11 @@ from typing import Any
 
 from bt_api_base.contracts.errors import ContractError, MalformedPayloadError
 
-from bt_api_iifl.normalization import to_decimal, try_parse_iifl_timestamp_utc
+from bt_api_iifl.normalization import (
+    MAX_XTS_TEXT_PAYLOAD_BYTES,
+    to_decimal,
+    try_parse_iifl_timestamp_utc,
+)
 from bt_api_iifl.symbol_codec import lookup_symbol_by_segment_and_id, parse_iifl_symbol
 
 __all__ = [
@@ -61,11 +65,33 @@ def positive_inst_id(raw: Any) -> int | None:
     return val if val > 0 else None
 
 
-def decode_iifl_json(raw: Any, *, container_name: str) -> Any:
+def decode_iifl_json(
+    raw: Any,
+    *,
+    container_name: str,
+    max_bytes: int = MAX_XTS_TEXT_PAYLOAD_BYTES,
+) -> Any:
     """Decode JSON string/bytes or snapshot an already-parsed mapping/sequence."""
-    if isinstance(raw, str | bytes):
-        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        stripped = text.strip()
+    if isinstance(raw, bytes):
+        if len(raw) > max_bytes:
+            raise MalformedPayloadError(
+                f"[IIFL] {container_name} payload exceeds max_bytes limit ({max_bytes} bytes)"
+            )
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MalformedPayloadError(
+                f"[IIFL] {container_name} received invalid UTF-8 payload: {exc}"
+            ) from exc
+        raw = text
+    if isinstance(raw, str):
+        if len(raw) > max_bytes or (
+            len(raw) * 4 > max_bytes and len(raw.encode("utf-8")) > max_bytes
+        ):
+            raise MalformedPayloadError(
+                f"[IIFL] {container_name} payload exceeds max_bytes limit ({max_bytes} bytes)"
+            )
+        stripped = raw.strip()
         # Allow raw pipe-delimited XTS OHLC or Master rows when passed as string
         if "|" in stripped and not stripped.startswith(("{", "[")):
             return stripped

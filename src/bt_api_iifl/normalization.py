@@ -18,6 +18,7 @@ Grounded verbatim in official IIFL Blaze XTS documentation:
 from __future__ import annotations
 
 import hashlib
+import io
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -27,6 +28,7 @@ from zoneinfo import ZoneInfo
 
 from bt_api_base.contracts.errors import (
     ContractError,
+    MalformedPayloadError,
     UnsupportedQuantityConversionError,
 )
 from bt_api_base.contracts.models import InstrumentSpec, OrderRequest
@@ -36,6 +38,8 @@ _IST = ZoneInfo("Asia/Kolkata")
 _UNIQUE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,20}$")
 
 IIFL_MAX_ORDER_UNIQUE_ID_LEN = 20
+MAX_XTS_TEXT_PAYLOAD_BYTES = 32 * 1024 * 1024
+MAX_XTS_OHLC_CANDLES = 100_000
 ALLOWED_IIFL_QUANTITY_UNITS: frozenset[str] = frozenset({"shares", "lots", "contracts", "base"})
 
 # Canonical timeframe -> official XTS `/apimarketdata/instruments/ohlc` `compressionValue`
@@ -105,6 +109,8 @@ __all__ = [
     "ALLOWED_IIFL_QUANTITY_UNITS",
     "IIFL_KLINE_COMPRESSIONS",
     "IIFL_MAX_ORDER_UNIQUE_ID_LEN",
+    "MAX_XTS_OHLC_CANDLES",
+    "MAX_XTS_TEXT_PAYLOAD_BYTES",
     "build_iifl_normalization_spec",
     "compute_xts_ohlc_time_window",
     "derive_xts_order_unique_id",
@@ -260,8 +266,25 @@ def compute_xts_ohlc_time_window(
     return format_xts_ohlc_datetime(start_utc), format_xts_ohlc_datetime(now)
 
 
-def parse_xts_ohlc_data_response(raw_data: Any) -> list[list[str]]:
+def _enforce_text_payload_bound(text: str, *, max_bytes: int, context: str) -> None:
+    if len(text) > max_bytes or (
+        len(text) * 4 > max_bytes and len(text.encode("utf-8")) > max_bytes
+    ):
+        raise MalformedPayloadError(
+            f"[IIFL] {context} payload exceeds max_bytes limit ({max_bytes} bytes)"
+        )
+
+
+def parse_xts_ohlc_data_response(
+    raw_data: Any,
+    *,
+    max_candles: int = MAX_XTS_OHLC_CANDLES,
+    max_bytes: int = MAX_XTS_TEXT_PAYLOAD_BYTES,
+) -> list[list[str]]:
     """Parse XTS `result.dataReponse` pipe-delimited string (`ts|o|h|l|c|v|oi|,`) into rows."""
+    if max_candles <= 0 or max_bytes <= 0:
+        raise ContractError("[IIFL] OHLC payload bounds must be positive integers")
+
     if isinstance(raw_data, Mapping):
         res = raw_data.get("result")
         if isinstance(res, Mapping):
@@ -270,41 +293,76 @@ def parse_xts_ohlc_data_response(raw_data: Any) -> list[list[str]]:
                 if res.get("dataReponse") is not None
                 else res.get("dataResponse")
             )
-            return parse_xts_ohlc_data_response(inner)
+            return parse_xts_ohlc_data_response(
+                inner,
+                max_candles=max_candles,
+                max_bytes=max_bytes,
+            )
         if "dataReponse" in raw_data or "dataResponse" in raw_data:
             inner_top = (
                 raw_data.get("dataReponse")
                 if raw_data.get("dataReponse") is not None
                 else raw_data.get("dataResponse")
             )
-            return parse_xts_ohlc_data_response(inner_top)
+            return parse_xts_ohlc_data_response(
+                inner_top,
+                max_candles=max_candles,
+                max_bytes=max_bytes,
+            )
         if isinstance(raw_data.get("candles"), list):
-            return parse_xts_ohlc_data_response(raw_data["candles"])
+            return parse_xts_ohlc_data_response(
+                raw_data["candles"],
+                max_candles=max_candles,
+                max_bytes=max_bytes,
+            )
         return []
 
     if isinstance(raw_data, list | tuple):
         rows_out: list[list[str]] = []
         for item in raw_data:
+            remaining = max_candles - len(rows_out)
             if isinstance(item, str):
-                rows_out.extend(parse_xts_ohlc_data_response(item))
+                if not item.strip():
+                    continue
+                if remaining <= 0:
+                    raise MalformedPayloadError(
+                        f"[IIFL] OHLC response exceeds max_candles limit ({max_candles})"
+                    )
+                rows_out.extend(
+                    parse_xts_ohlc_data_response(
+                        item,
+                        max_candles=remaining,
+                        max_bytes=max_bytes,
+                    )
+                )
             elif isinstance(item, list | tuple) and len(item) >= 6:
+                if remaining <= 0:
+                    raise MalformedPayloadError(
+                        f"[IIFL] OHLC response exceeds max_candles limit ({max_candles})"
+                    )
                 rows_out.append([str(x) for x in item[:7]])
         return rows_out
 
     if not isinstance(raw_data, str):
         return []
+    _enforce_text_payload_bound(raw_data, max_bytes=max_bytes, context="OHLC dataReponse")
     cleaned = raw_data.strip()
     if not cleaned:
         return []
 
     out: list[list[str]] = []
-    for chunk in re.split(r"[,\n]+", cleaned):
-        part = chunk.strip().strip("|")
-        if not part:
-            continue
-        cols = [c.strip() for c in part.split("|")]
-        if len(cols) >= 6:
-            out.append(cols[:7])
+    for raw_line in io.StringIO(cleaned):
+        for chunk in raw_line.split(","):
+            part = chunk.strip().strip("|")
+            if not part:
+                continue
+            cols = [c.strip() for c in part.split("|")]
+            if len(cols) >= 6:
+                if len(out) >= max_candles:
+                    raise MalformedPayloadError(
+                        f"[IIFL] OHLC response exceeds max_candles limit ({max_candles})"
+                    )
+                out.append(cols[:7])
     return out
 
 
