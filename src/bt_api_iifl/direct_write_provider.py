@@ -716,6 +716,18 @@ class IiflDirectWriteProvider:
             f"[{self.route}] Unsupported IIFL XTS write operation {operation!r}"
         )
 
+    def _resolve_dealer_client_id(
+        self,
+        native_id: NativeOrderIdentity,
+        ext: Mapping[str, Any],
+    ) -> str | None:
+        raw_cid = ext.get("client_id") if ext.get("client_id") is not None else ext.get("clientID")
+        if raw_cid is not None and str(raw_cid).strip():
+            return str(raw_cid).strip()
+        if not self._feed.is_investor_client and native_id.account_id.strip():
+            return native_id.account_id.strip()
+        return None
+
     @staticmethod
     def _validate_price_against_spec(
         price: Decimal | None,
@@ -843,6 +855,8 @@ class IiflDirectWriteProvider:
         except (TypeError, ValueError) as ext_exc:
             return self._reject(grant, native_id, "e-request-0001", ext_exc)
 
+        dealer_cid = self._resolve_dealer_client_id(native_id, ext)
+
         with self._feed.track_wire_entry() as wire_state:
             try:
                 resp = self._feed.place_order(
@@ -862,7 +876,7 @@ class IiflDirectWriteProvider:
                         else None
                     ),
                     exchange_instrument_id=inst_int,
-                    client_id=str(ext["client_id"]) if ext.get("client_id") is not None else None,
+                    client_id=dealer_cid,
                     client_order_id=coid,
                 )
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
@@ -959,11 +973,15 @@ class IiflDirectWriteProvider:
             account_id=native_id.account_id,
         )
         ext = request.venue_extensions
+        dealer_cid = self._resolve_dealer_client_id(native_id, ext)
 
         remote_row: Mapping[str, Any] = {}
         if prior is None:
             try:
-                detail_resp = self._feed.get_order_book(app_order_id=target_oid)
+                detail_resp = self._feed.get_order_book(
+                    app_order_id=target_oid,
+                    client_id=dealer_cid,
+                )
                 detail_raw = detail_resp.get_input_data()
                 if is_iifl_payload_success(detail_raw, operation_kind="read"):
                     remote_row = extract_iifl_order_row(detail_raw, target_order_id=target_oid)
@@ -1129,6 +1147,7 @@ class IiflDirectWriteProvider:
                     modified_time_in_force=tif,
                     order_unique_identifier=uniq_str,
                     symbol=canon_sym,
+                    client_id=dealer_cid,
                 )
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
                 raise
@@ -1241,6 +1260,11 @@ class IiflDirectWriteProvider:
             or self.lookup_client_order_id(target_oid)
         )
         uniq_opt = derive_xts_order_unique_id(coid_out) if coid_out else None
+        raw_ext = getattr(request, "venue_extensions", None)
+        dealer_cid = self._resolve_dealer_client_id(
+            native_id,
+            raw_ext if isinstance(raw_ext, Mapping) else {},
+        )
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -1248,6 +1272,7 @@ class IiflDirectWriteProvider:
                     cancel_canon,
                     target_oid,
                     order_unique_identifier=uniq_opt,
+                    client_id=dealer_cid,
                 )
             except (WriteAdmissionDeniedError, CapabilityNotSupportedError):
                 raise

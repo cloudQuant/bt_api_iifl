@@ -131,10 +131,12 @@ def _normalize_ticker_list(
                 e_sym = resolve_row_canonical_symbol(q_obj, fallback_symbol=sym)
                 tk = IiflTickerData(q_obj, e_sym or sym, asset, True)
                 tk.init_data()
+                tk.freeze()
                 out.append(tk)
         return out, True
     tk = IiflTickerData(input_data, sym, asset, True)
     tk.init_data()
+    tk.freeze()
     return [tk], True
 
 
@@ -146,8 +148,21 @@ def _normalize_depth_list(
         return [], False
     sym = str(extra_data.get("symbol_name") or "")
     asset = str(extra_data.get("asset_type") or "STK")
+    res = unwrap_xts_result(input_data)
+    if isinstance(res, Mapping) and isinstance(res.get("listQuotes"), list):
+        out: list[IiflOrderBookData] = []
+        for entry in res["listQuotes"]:
+            q_obj = extract_xts_quote_object(entry)
+            if q_obj:
+                e_sym = resolve_row_canonical_symbol(q_obj, fallback_symbol=sym)
+                ob = IiflOrderBookData(q_obj, e_sym or sym, asset, True)
+                ob.init_data()
+                ob.freeze()
+                out.append(ob)
+        return out, True
     ob = IiflOrderBookData(input_data, sym, asset, True)
     ob.init_data()
+    ob.freeze()
     return [ob], True
 
 
@@ -166,6 +181,7 @@ def _normalize_bar_list(
     for row in sliced:
         bar = IiflBarData(row, sym, asset, True)
         bar.init_data()
+        bar.freeze()
         out.append(bar)
     return out, True
 
@@ -203,11 +219,13 @@ def _normalize_order_list(
                 OrderStatus.PARTIAL,
             }:
                 continue
+            container.freeze()
             items.append(container)
         return items, True
 
     od = IiflOrderData(input_data, sym, asset, True, target_order_id=target_oid)
     od.init_data()
+    od.freeze()
     return [od], True
 
 
@@ -231,6 +249,7 @@ def _normalize_trade_list(
             continue
         td = IiflTradeData(row, row_sym or sym, asset, True)
         td.init_data()
+        td.freeze()
         out.append(td)
     return out, True
 
@@ -251,6 +270,7 @@ def _normalize_position_list(
             continue
         pd = IiflPositionData(row, row_sym or sym, asset, True)
         pd.init_data()
+        pd.freeze()
         out.append(pd)
     return out, True
 
@@ -265,6 +285,7 @@ def _normalize_balance_list(
     acct_id = str(extra_data.get("account_id") or "") or None
     bd = IiflBalanceData(input_data, "INR", asset, True, account_id=acct_id)
     bd.init_data()
+    bd.freeze()
     return [bd], True
 
 
@@ -278,6 +299,7 @@ def _normalize_account_list(
     acct_id = str(extra_data.get("account_id") or "") or None
     ad = IiflAccountData(input_data, "INR", asset, True, account_id=acct_id)
     ad.init_data()
+    ad.freeze()
     return [ad], True
 
 
@@ -302,6 +324,7 @@ def _normalize_master_list(
     for row in rows:
         sd = IiflSymbolData(row, True, asset_type=asset)
         sd.init_data()
+        sd.freeze()
         out.append(sd)
     return out, True
 
@@ -665,26 +688,43 @@ class IiflRequestDataStock(IiflRequestData):
 
     def get_market_depth(
         self,
-        symbol: str,
+        symbol: str | Sequence[str],
         *,
         extra_data: Mapping[str, Any] | None = None,
     ) -> RequestData:
         """Call official `POST /apimarketdata/instruments/quotes` (`xtsMessageCode=1502`)."""
-        resolved = resolve_xts_instrument(symbol)
-        body = {
-            "instruments": [
+        raw_items = (
+            [s.strip() for s in symbol.split(",") if s.strip()]
+            if isinstance(symbol, str)
+            else [str(s).strip() for s in symbol if str(s).strip()]
+        )
+        if not raw_items:
+            raise ContractError("[IIFL] get_market_depth requires at least 1 symbol")
+        if len(raw_items) > IIFL_MAX_QUOTE_INSTRUMENTS:
+            raise ContractError(
+                f"[IIFL] /apimarketdata/instruments/quotes allows at most "
+                f"{IIFL_MAX_QUOTE_INSTRUMENTS} instruments per request, got {len(raw_items)}"
+            )
+        instruments = []
+        canon_list = []
+        for item in raw_items:
+            resolved = resolve_xts_instrument(item)
+            canon_list.append(resolved.canonical_symbol)
+            instruments.append(
                 {
                     "exchangeSegment": resolved.exchange_segment_id,
                     "exchangeInstrumentID": resolved.exchange_instrument_id,
                 }
-            ],
+            )
+        body = {
+            "instruments": instruments,
             "xtsMessageCode": 1502,
             "publishFormat": "JSON",
         }
         return self.request(
             "get_depth",
             body=body,
-            extra_data={"symbol_name": resolved.canonical_symbol, **_as_extra_dict(extra_data)},
+            extra_data={"symbol_name": canon_list[0], **_as_extra_dict(extra_data)},
             operation_kind="read",
             normalize_func=_normalize_depth_list,
         )

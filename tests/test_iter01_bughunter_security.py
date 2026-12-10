@@ -601,3 +601,186 @@ def test_bhs06_socketio_partial_startup_rollback_and_intrasecond_tick_dedup() ->
             stream.stop()
     finally:
         feed.disconnect()
+
+
+def test_bhs07_container_freeze_multidepth_borrowed_feed_and_dealer_routing() -> None:
+    import json
+
+    feed = build_golden_mock_feed()
+    try:
+        # 1. Every normalized container family returned by RequestData.get_data() MUST be frozen
+        batches = [
+            feed.get_profile().get_data(),
+            feed.get_balance().get_data(),
+            feed.get_master(("NSECM",)).get_data(),
+            feed.get_quotes(["NSECM:RELIANCE-EQ"], xts_message_code=1501).get_data(),
+            feed.get_market_depth("NSECM:RELIANCE-EQ").get_data(),
+            feed.get_ohlc(
+                "NSECM:RELIANCE-EQ",
+                "1m",
+                start_time="Dec 10 2024 091500",
+                end_time="Dec 10 2024 153000",
+            ).get_data(),
+            feed.get_order_book().get_data(),
+            feed.get_trade_book().get_data(),
+            feed.get_positions().get_data(),
+            feed.get_holdings().get_data(),
+        ]
+        for batch in batches:
+            assert len(batch) >= 1
+            for item in batch:
+                assert item.is_frozen() is True
+
+        # 2. Multi-instrument 1502 depth normalization & borrowed-feed close ownership
+        depth_fixture = load_golden_json("quotes_1502.json")
+        first_quote = json.loads(depth_fixture["result"]["listQuotes"][0])
+        second_quote = dict(first_quote)
+        second_quote["ExchangeInstrumentID"] = 11536
+        multi_depth_payload = {
+            "type": "success",
+            "code": "s-quotes-0001",
+            "result": {
+                "mdp": 1502,
+                "listQuotes": [json.dumps(first_quote), json.dumps(second_quote)],
+            },
+        }
+
+        dealer_reqs: list[httpx.Request] = []
+
+        def _dealer_router(req: httpx.Request) -> httpx.Response:
+            dealer_reqs.append(req)
+            if req.url.path == "/apimarketdata/instruments/quotes":
+                return httpx.Response(200, json=multi_depth_payload)
+            if req.url.path == "/interactive/user/balance":
+                return httpx.Response(200, json=load_golden_json("balance.json"))
+            if req.url.path == "/interactive/portfolio/positions":
+                return httpx.Response(200, json=load_golden_json("positions.json"))
+            if req.url.path == "/interactive/portfolio/holdings":
+                return httpx.Response(200, json=load_golden_json("holdings.json"))
+            if req.url.path == "/interactive/orders/trades":
+                return httpx.Response(
+                    200,
+                    json={
+                        "type": "success",
+                        "result": [
+                            {
+                                "ExecutionID": "EXEC777",
+                                "appOrderID": 1200043151,
+                                "ExchangeSegment": "NSECM",
+                                "ExchangeInstrumentID": 2885,
+                                "TradingSymbol": "RELIANCE-EQ",
+                                "OrderSide": "BUY",
+                                "LastTradedPrice": 1285.0,
+                                "LastTradedQuantity": 5,
+                                "LastExecutionTransactTime": "10-12-2024 09:20:01",
+                            }
+                        ],
+                    },
+                )
+            if req.url.path == "/interactive/orders" and req.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "type": "success",
+                        "result": [
+                            {
+                                "appOrderID": 1200043151,
+                                "ExchangeSegment": "NSECM",
+                                "ExchangeInstrumentID": 2885,
+                                "TradingSymbol": "RELIANCE-EQ",
+                                "OrderSide": "BUY",
+                                "OrderType": "LIMIT",
+                                "OrderStatus": "New",
+                                "OrderQuantity": 10,
+                                "OrderPrice": 1280.0,
+                                "CumulativeQuantity": 0,
+                            }
+                        ],
+                    },
+                )
+            if req.url.path == "/interactive/orders":
+                return httpx.Response(
+                    200,
+                    json={"type": "success", "result": {"appOrderID": 1200043151}},
+                )
+            return httpx.Response(200, json={"type": "success", "result": []})
+
+        dealer_feed = IiflRequestDataStock(
+            environment="live",
+            access_token=DEMO_INTERACTIVE_JWT,
+            market_access_token=DEMO_INTERACTIVE_JWT,
+            is_investor_client=False,
+            client_code="DEALER01",
+            transport=httpx.MockTransport(_dealer_router),
+        )
+        try:
+            books = dealer_feed.get_market_depth(["NSECM:RELIANCE-EQ", "NSECM:TCS-EQ"]).get_data()
+            assert len(books) == 2
+            assert books[0].is_frozen() is True
+            assert books[1].is_frozen() is True
+            assert books[0].symbol_name == "NSECM:RELIANCE-EQ"
+            assert books[1].symbol_name == "NSECM:TCS-EQ"
+
+            @dataclass
+            class _LiveDealerCfg:
+                route: str = "IIFL___STK"
+                account_id: str = "SUBCLIENT99"
+                environment: str = "live"
+                write_enabled: bool = True
+                options: dict[str, str] = field(default_factory=dict)
+
+            manifest = build_manifest()
+            driver = IiflLiveRouteDriver(
+                manifest=manifest,
+                descriptor=manifest.routes["IIFL___STK"],
+                route_config=_LiveDealerCfg(),
+                feed=dealer_feed,
+            )
+            dealer_reqs.clear()
+            driver.fetch_balances("SUBCLIENT99")
+            driver.fetch_positions("SUBCLIENT99")
+            driver.fetch_holdings("SUBCLIENT99")
+            driver.fetch_open_orders("SUBCLIENT99")
+            fills, _cur = driver.fetch_fills("SUBCLIENT99")
+            assert len(fills) == 1
+            assert fills[0].order_id == "1200043151"
+            ord_snap = driver.get_order("SUBCLIENT99", "NSECM:RELIANCE-EQ", order_id="1200043151")
+            assert ord_snap is not None
+            assert ord_snap.order_id == "1200043151"
+
+            for r in dealer_reqs:
+                assert r.url.params.get("clientID") == "SUBCLIENT99"
+
+            dealer_reqs.clear()
+            nid = driver.reserve_native_identity(account_id="SUBCLIENT99", client_order_id="dlr1")
+            grant_p = WriteAdmissionGrant(
+                intent_id="bhs07-dlr-place",
+                route="IIFL___STK",
+                session_generation=driver.current_session_generation(),
+                native_identity=nid,
+            )
+            p_out = driver.send_single_write(
+                grant_p,
+                "place_order",
+                OrderRequest(
+                    symbol="NSECM:RELIANCE-EQ",
+                    side=OrderSide.BUY,
+                    order_type=OrderType.LIMIT,
+                    quantity=Decimal("10"),
+                    quantity_unit="shares",
+                    price=Decimal("1280.00"),
+                    client_order_id="dlr1",
+                ),
+            )
+            assert p_out.status == WriteStatus.SENT
+            placed_body = json.loads(dealer_reqs[-1].content.decode("utf-8"))
+            assert placed_body["clientID"] == "SUBCLIENT99"
+
+            # Borrowed feed must remain connected when driver.close() runs
+            driver.close()
+            assert dealer_feed.is_connected() is True
+        finally:
+            dealer_feed.disconnect()
+    finally:
+        feed.disconnect()
+

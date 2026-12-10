@@ -236,6 +236,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
         else:
             self._active_backend = "venue_live" if self._environment == "live" else "local_paper"
 
+        self._owns_feed = feed is None
         if feed is not None:
             self._feed = feed
         else:
@@ -269,7 +270,8 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
             and not uses_mock
             and not allow_prod_write
         ):
-            self._feed.disconnect()
+            if self._owns_feed:
+                self._feed.disconnect()
             raise ContractError(
                 "[IIFL] Live production writes require options['allow_production_write']='true'"
             )
@@ -333,6 +335,13 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
                 raise ContractError(
                     f"[{self.descriptor.route_key}] IiflLiveRouteDriver is already closed"
                 )
+
+    def _dealer_client_kw(self, account_id: str) -> dict[str, Any]:
+        if not self._feed.is_investor_client:
+            acct = str(account_id or "").strip()
+            if acct:
+                return {"client_id": acct}
+        return {}
 
     def _require_remote_credentials(
         self,
@@ -785,7 +794,11 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
         self._ensure_open()
         if self.is_remote_backend:
             self._require_remote_credentials("fetch_balances", api_domain="interactive")
-            resp = self._call_remote_read("balances_unavailable", self._feed.get_funds)
+            dealer_kw = self._dealer_client_kw(account_id)
+            resp = self._call_remote_read(
+                "balances_unavailable",
+                lambda: self._feed.get_funds(**dealer_kw),
+            )
             payload = self._unwrap_remote_payload(resp, reason="balances_unavailable")
             metrics = extract_xts_balance_metrics(payload)
             return (
@@ -864,7 +877,11 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
         self._ensure_open()
         if self.is_remote_backend:
             self._require_remote_credentials("fetch_positions", api_domain="interactive")
-            resp = self._call_remote_read("positions_unavailable", self._feed.get_positions)
+            dealer_kw = self._dealer_client_kw(account_id)
+            resp = self._call_remote_read(
+                "positions_unavailable",
+                lambda: self._feed.get_positions(**dealer_kw),
+            )
             payload = self._unwrap_remote_payload(resp, reason="positions_unavailable")
             rows = extract_iifl_position_rows(payload)
             now_utc = datetime.now(UTC)
@@ -932,7 +949,11 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
         if not self.is_remote_backend:
             return ()
         self._require_remote_credentials("fetch_holdings", api_domain="interactive")
-        resp = self._call_remote_read("holdings_unavailable", self._feed.get_holdings)
+        dealer_kw = self._dealer_client_kw(account_id)
+        resp = self._call_remote_read(
+            "holdings_unavailable",
+            lambda: self._feed.get_holdings(**dealer_kw),
+        )
         payload = self._unwrap_remote_payload(resp, reason="holdings_unavailable")
         rows = extract_iifl_position_rows(payload)
         now_utc = datetime.now(UTC)
@@ -974,7 +995,11 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
         self._ensure_open()
         if self.is_remote_backend:
             self._require_remote_credentials("fetch_open_orders", api_domain="interactive")
-            resp = self._call_remote_read("open_orders_unavailable", self._feed.get_order_book)
+            dealer_kw = self._dealer_client_kw(account_id)
+            resp = self._call_remote_read(
+                "open_orders_unavailable",
+                lambda: self._feed.get_order_book(**dealer_kw),
+            )
             payload = self._unwrap_remote_payload(resp, reason="open_orders_unavailable")
             rows = unwrap_xts_result(payload)
             if not isinstance(rows, list):
@@ -1026,7 +1051,11 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
 
         if self.is_remote_backend:
             self._require_remote_credentials("fetch_fills", api_domain="interactive")
-            resp = self._call_remote_read("fills_unavailable", self._feed.get_trade_book)
+            dealer_kw = self._dealer_client_kw(account_id)
+            resp = self._call_remote_read(
+                "fills_unavailable",
+                lambda: self._feed.get_trade_book(**dealer_kw),
+            )
             payload = self._unwrap_remote_payload(resp, reason="fills_unavailable")
             rows = unwrap_xts_result(payload)
             if not isinstance(rows, list):
@@ -1043,7 +1072,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
                 except ContractError:
                     continue
                 fid = str(row.get("ExecutionID") or row.get("TradeID") or "").strip()
-                oid = str(row.get("AppOrderID") or "").strip()
+                oid = str(row.get("AppOrderID") or row.get("appOrderID") or "").strip()
                 if not fid or not oid:
                     continue
                 px = to_decimal(row.get("LastTradedPrice"), "0")
@@ -1134,6 +1163,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
 
         if self.is_remote_backend:
             self._require_remote_credentials("get_order", api_domain="interactive")
+            dealer_kw = self._dealer_client_kw(account_id)
             target_oid = oid_clean or (
                 self._direct_writer.lookup_venue_order_id(coid_clean, account_id=account_id)
                 if coid_clean
@@ -1142,7 +1172,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
             if target_oid is not None:
                 resp = self._call_remote_read(
                     "order_detail_unavailable",
-                    lambda: self._feed.get_order_book(app_order_id=target_oid),
+                    lambda: self._feed.get_order_book(app_order_id=target_oid, **dealer_kw),
                 )
                 raw = resp.get_input_data()
                 if isinstance(raw, Mapping) and not is_iifl_payload_success(raw):
@@ -1163,7 +1193,8 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
                         r
                         for r in rows
                         if isinstance(r, Mapping)
-                        and str(r.get("AppOrderID") or "").strip() == target_oid
+                        and str(r.get("AppOrderID") or r.get("appOrderID") or "").strip()
+                        == target_oid
                     ]
                     if candidates:
                         matched_row = candidates[-1]
@@ -1193,7 +1224,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
             derived_uniq = derive_xts_order_unique_id(coid_clean)
             book_resp = self._call_remote_read(
                 "order_book_unavailable",
-                self._feed.get_order_book,
+                lambda: self._feed.get_order_book(**dealer_kw),
             )
             book_payload = self._unwrap_remote_payload(book_resp, reason="order_book_unavailable")
             rows = unwrap_xts_result(book_payload)
@@ -1203,7 +1234,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
                         continue
                     row_uniq = str(row.get("OrderUniqueIdentifier") or "").strip()
                     if row_uniq and row_uniq in {coid_clean, derived_uniq}:
-                        oid = str(row.get("AppOrderID") or "").strip()
+                        oid = str(row.get("AppOrderID") or row.get("appOrderID") or "").strip()
                         snap = project_iifl_order_snapshot(
                             row,
                             route=self.descriptor.route_key,
@@ -1248,7 +1279,8 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
             if self._closed:
                 return
             self._closed = True
-        self._feed.disconnect()
+        if self._owns_feed:
+            self._feed.disconnect()
 
     def __enter__(self) -> Self:
         return self
