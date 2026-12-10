@@ -70,6 +70,7 @@ from bt_api_iifl.feeds.stock import (
     IiflRequestDataStock,
 )
 from bt_api_iifl.normalization import (
+    ALLOWED_IIFL_QUANTITY_UNITS,
     derive_xts_order_unique_id,
     parse_iifl_timestamp_utc,
     resolve_iifl_order_qty,
@@ -95,6 +96,14 @@ _ACTIVE_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
         OrderLifecycleStatus.SUBMITTED,
         OrderLifecycleStatus.OPEN,
         OrderLifecycleStatus.PARTIALLY_FILLED,
+    }
+)
+_TERMINAL_STATUSES: frozenset[OrderLifecycleStatus] = frozenset(
+    {
+        OrderLifecycleStatus.FILLED,
+        OrderLifecycleStatus.CANCELED,
+        OrderLifecycleStatus.REJECTED,
+        OrderLifecycleStatus.EXPIRED,
     }
 )
 _ALLOWED_RAW_WRITES: frozenset[str] = frozenset(
@@ -972,6 +981,23 @@ class IiflDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is not None and prior.status in _TERMINAL_STATUSES:
+            return self._reject(
+                grant,
+                native_id,
+                "e-order-0001",
+                f"Order {target_oid} is already in terminal status {prior.status.value}",
+            )
+        if (
+            request.quantity_unit is not None
+            and request.quantity_unit not in ALLOWED_IIFL_QUANTITY_UNITS
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "e-request-0001",
+                f"Unsupported quantity_unit {request.quantity_unit!r}",
+            )
         ext = request.venue_extensions
         dealer_cid = self._resolve_dealer_client_id(native_id, ext)
 
@@ -987,6 +1013,19 @@ class IiflDirectWriteProvider:
                     remote_row = extract_iifl_order_row(detail_raw, target_order_id=target_oid)
             except Exception:
                 remote_row = {}
+            if remote_row and remote_row.get("OrderStatus") is not None:
+                rem_status = map_iifl_lifecycle_status(
+                    remote_row.get("OrderStatus"),
+                    filled_qty=to_decimal(remote_row.get("CumulativeQuantity"), "0"),
+                    orig_qty=to_decimal(remote_row.get("OrderQuantity"), "0"),
+                )
+                if rem_status in _TERMINAL_STATUSES:
+                    return self._reject(
+                        grant,
+                        native_id,
+                        "e-order-0001",
+                        f"Order {target_oid} is already in terminal status {rem_status.value}",
+                    )
 
         eff_otype = _map_iifl_order_type(
             ext.get("new_order_type") or remote_row.get("OrderType"),
@@ -1030,15 +1069,28 @@ class IiflDirectWriteProvider:
                 else to_decimal(remote_row.get("OrderPrice"), "0")
             )
         )
-        eff_qty = (
-            request.new_quantity
-            if request.new_quantity is not None
-            else (
-                prior.quantity
-                if prior is not None
-                else to_decimal(remote_row.get("OrderQuantity"), "0")
-            )
+        spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
+        lot_size = (
+            spec.lot_size if spec is not None and spec.lot_size > Decimal("0") else Decimal("1")
         )
+        if request.new_quantity is not None:
+            eff_qty = request.new_quantity
+            q_unit: QuantityUnit = (
+                request.quantity_unit
+                if request.quantity_unit is not None
+                else (prior.quantity_unit if prior is not None else "shares")
+            )
+            wire_qty_dec = (eff_qty * lot_size) if q_unit == "lots" else eff_qty
+        elif prior is not None:
+            eff_qty = prior.quantity
+            q_unit = prior.quantity_unit
+            wire_qty_dec = (eff_qty * lot_size) if q_unit == "lots" else eff_qty
+        else:
+            # Remote XTS OrderBook rows always report OrderQuantity in wire shares
+            eff_qty = to_decimal(remote_row.get("OrderQuantity"), "0")
+            q_unit = "shares"
+            wire_qty_dec = eff_qty
+
         if eff_qty <= Decimal("0") or eff_qty != eff_qty.to_integral_value():
             return self._reject(
                 grant,
@@ -1047,21 +1099,16 @@ class IiflDirectWriteProvider:
                 f"Amended quantity must be a positive integer, got {eff_qty}",
             )
 
-        filled_so_far = (
-            prior.filled_quantity
-            if prior is not None
-            else to_decimal(remote_row.get("CumulativeQuantity"), "0")
-        )
-        spec = self._spec_resolver(canon_sym) if self._spec_resolver is not None else None
-        lot_size = (
-            spec.lot_size if spec is not None and spec.lot_size > Decimal("0") else Decimal("1")
-        )
-        q_unit: QuantityUnit = (
-            request.quantity_unit
-            if request.quantity_unit is not None
-            else (prior.quantity_unit if prior is not None else "shares")
-        )
-        wire_qty_dec = (eff_qty * lot_size) if q_unit == "lots" else eff_qty
+        if prior is not None:
+            filled_so_far = prior.filled_quantity
+            filled_wire_shares = (
+                (prior.filled_quantity * lot_size)
+                if prior.quantity_unit == "lots"
+                else prior.filled_quantity
+            )
+        else:
+            filled_so_far = to_decimal(remote_row.get("CumulativeQuantity"), "0")
+            filled_wire_shares = filled_so_far
         if (wire_qty_dec % lot_size) != Decimal("0"):
             return self._reject(
                 grant,
@@ -1076,12 +1123,12 @@ class IiflDirectWriteProvider:
                 "e-request-0001",
                 f"Amended quantity {wire_qty_dec} exceeds FreezeQty {spec.max_qty}",
             )
-        if wire_qty_dec < filled_so_far:
+        if wire_qty_dec < filled_wire_shares:
             return self._reject(
                 grant,
                 native_id,
                 "e-request-0001",
-                f"Amended quantity {wire_qty_dec} cannot be < filled_quantity {filled_so_far}",
+                f"Amended quantity {wire_qty_dec} cannot be < filled_quantity {filled_wire_shares}",
             )
 
         new_stop_px = (
@@ -1231,6 +1278,13 @@ class IiflDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
+        if prior is not None and prior.status in _TERMINAL_STATUSES:
+            return self._reject(
+                grant,
+                native_id,
+                "e-order-0001",
+                f"Order {target_oid} is already in terminal status {prior.status.value}",
+            )
         cancel_canon: str
         if request.symbol and request.symbol.strip():
             try:

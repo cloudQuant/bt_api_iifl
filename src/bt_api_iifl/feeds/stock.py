@@ -25,6 +25,7 @@ Grounded 1-to-1 in official IIFL Blaze XTS documentation:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import Any
@@ -106,12 +107,17 @@ def _as_extra_dict(extra_data: Any) -> dict[str, Any]:
 
 
 def _wire_price(dec: Decimal) -> int | float:
+    if not dec.is_finite():
+        raise ContractError(f"[IIFL] Non-finite wire price {dec!r}")
     if dec <= Decimal("0"):
         return 0
     norm = dec.normalize()
     if norm == norm.to_integral_value():
         return int(norm)
-    return float(str(norm))
+    val = float(format(norm, "f"))
+    if not math.isfinite(val):
+        raise ContractError(f"[IIFL] Wire price overflow {dec!r}")
+    return val
 
 
 def _normalize_ticker_list(
@@ -505,8 +511,10 @@ class IiflRequestDataStock(IiflRequestData):
         client_id: str | None = None,
     ) -> RequestData:
         """Call official `PUT /interactive/portfolio/positions/convert`."""
-        if target_qty <= 0:
-            raise ContractError("[IIFL] convert_position target_qty must be > 0")
+        if isinstance(target_qty, bool) or not isinstance(target_qty, int) or target_qty <= 0:
+            raise ContractError("[IIFL] convert_position target_qty must be a positive integer")
+        if isinstance(exchange_instrument_id, bool):
+            raise ContractError("[IIFL] exchange_instrument_id must not be a boolean")
         resolved = resolve_xts_instrument(symbol, explicit_instrument_id=exchange_instrument_id)
         old_p = str(old_product_type).strip().upper()
         new_p = str(new_product_type).strip().upper()
@@ -606,7 +614,7 @@ class IiflRequestDataStock(IiflRequestData):
         extra_data: Mapping[str, Any] | None = None,
     ) -> RequestData:
         """Call official `POST /apimarketdata/instruments/quotes` (read POST)."""
-        if xts_message_code not in VALID_XTS_MESSAGE_CODES:
+        if isinstance(xts_message_code, bool) or xts_message_code not in VALID_XTS_MESSAGE_CODES:
             raise ContractError(
                 f"[IIFL] Unsupported xtsMessageCode {xts_message_code!r}; "
                 f"expected one of {sorted(VALID_XTS_MESSAGE_CODES)}"
@@ -653,7 +661,10 @@ class IiflRequestDataStock(IiflRequestData):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        msg_code = int(kwargs.get("xts_message_code", 1501))
+        raw_code = kwargs.get("xts_message_code", 1501)
+        if isinstance(raw_code, bool):
+            raise ContractError("[IIFL] xts_message_code must not be a boolean")
+        msg_code = int(raw_code)
         return self.get_quotes(
             [str(symbol)],
             xts_message_code=msg_code,
@@ -666,8 +677,16 @@ class IiflRequestDataStock(IiflRequestData):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
+        raw_code = kwargs.get("xts_message_code", 1501)
+        if isinstance(raw_code, bool):
+            raise ContractError("[IIFL] xts_message_code must not be a boolean")
+        msg_code = int(raw_code)
+        if msg_code not in VALID_XTS_MESSAGE_CODES:
+            raise ContractError(
+                f"[IIFL] Unsupported xtsMessageCode {msg_code!r}; "
+                f"expected one of {sorted(VALID_XTS_MESSAGE_CODES)}"
+            )
         resolved = resolve_xts_instrument(str(symbol))
-        msg_code = int(kwargs.get("xts_message_code", 1501))
         body = {
             "instruments": [
                 {
@@ -803,8 +822,8 @@ class IiflRequestDataStock(IiflRequestData):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        if count <= 0:
-            raise ContractError(f"[IIFL] kline count must be > 0, got {count}")
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise ContractError(f"[IIFL] kline count must be a positive integer, got {count!r}")
         norm_comp = normalize_iifl_compression(period)
         default_start, default_end = compute_xts_ohlc_time_window(norm_comp, limit=count)
         return self.get_ohlc(
@@ -823,8 +842,8 @@ class IiflRequestDataStock(IiflRequestData):
         extra_data: Any = None,
         **kwargs: Any,
     ) -> RequestData:
-        if count <= 0:
-            raise ContractError(f"[IIFL] kline count must be > 0, got {count}")
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise ContractError(f"[IIFL] kline count must be a positive integer, got {count!r}")
         resolved = resolve_xts_instrument(str(symbol))
         norm_comp = normalize_iifl_compression(str(period))
         default_start, default_end = compute_xts_ohlc_time_window(norm_comp, limit=count)
@@ -854,7 +873,7 @@ class IiflRequestDataStock(IiflRequestData):
         xts_message_code: int = 1502,
     ) -> RequestData:
         """Call official `POST /apimarketdata/instruments/subscription`."""
-        if xts_message_code not in VALID_XTS_MESSAGE_CODES:
+        if isinstance(xts_message_code, bool) or xts_message_code not in VALID_XTS_MESSAGE_CODES:
             raise ContractError(f"[IIFL] Invalid xtsMessageCode {xts_message_code!r}")
         instruments = [
             {
@@ -879,7 +898,7 @@ class IiflRequestDataStock(IiflRequestData):
         xts_message_code: int = 1502,
     ) -> RequestData:
         """Call official `PUT /apimarketdata/instruments/subscription`."""
-        if xts_message_code not in VALID_XTS_MESSAGE_CODES:
+        if isinstance(xts_message_code, bool) or xts_message_code not in VALID_XTS_MESSAGE_CODES:
             raise ContractError(f"[IIFL] Invalid xtsMessageCode {xts_message_code!r}")
         instruments = [
             {
@@ -1082,6 +1101,11 @@ class IiflRequestDataStock(IiflRequestData):
         qty_dec = to_decimal(volume, default=None)
         if qty_dec <= Decimal("0") or qty_dec != qty_dec.to_integral_value():
             raise ContractError(f"[IIFL] Order volume must be a positive integer, got {volume!r}")
+        raw_disc = kwargs.get("disclosed_qty", 0)
+        if isinstance(raw_disc, bool):
+            raise ContractError("[IIFL] disclosed_qty must not be a boolean")
+        if isinstance(kwargs.get("exchange_instrument_id"), bool):
+            raise ContractError("[IIFL] exchange_instrument_id must not be a boolean")
 
         return self.place_order(
             symbol=symbol,
@@ -1092,7 +1116,7 @@ class IiflRequestDataStock(IiflRequestData):
             limit_price=price if price is not None else Decimal("0"),
             stop_price=kwargs.get("stop_price", Decimal("0")),
             time_in_force=str(kwargs.get("time_in_force") or "DAY"),
-            disclosed_qty=int(kwargs.get("disclosed_qty", 0)),
+            disclosed_qty=int(raw_disc),
             order_unique_identifier=kwargs.get("order_unique_identifier"),
             api_order_source=kwargs.get("api_order_source"),
             exchange_instrument_id=kwargs.get("exchange_instrument_id"),
@@ -1127,6 +1151,11 @@ class IiflRequestDataStock(IiflRequestData):
         qty_dec = to_decimal(volume, default=None)
         if qty_dec <= Decimal("0") or qty_dec != qty_dec.to_integral_value():
             raise ContractError(f"[IIFL] Order volume must be a positive integer, got {volume!r}")
+        raw_disc = kwargs.get("disclosed_qty", 0)
+        if isinstance(raw_disc, bool):
+            raise ContractError("[IIFL] disclosed_qty must not be a boolean")
+        if isinstance(kwargs.get("exchange_instrument_id"), bool):
+            raise ContractError("[IIFL] exchange_instrument_id must not be a boolean")
         canon, body = self._build_place_order_body(
             symbol=symbol,
             side=side_part,
@@ -1136,7 +1165,7 @@ class IiflRequestDataStock(IiflRequestData):
             limit_price=price if price is not None else Decimal("0"),
             stop_price=kwargs.get("stop_price", Decimal("0")),
             time_in_force=str(kwargs.get("time_in_force") or "DAY"),
-            disclosed_qty=int(kwargs.get("disclosed_qty", 0)),
+            disclosed_qty=int(raw_disc),
             order_unique_identifier=kwargs.get("order_unique_identifier") or client_order_id,
             api_order_source=kwargs.get("api_order_source"),
             exchange_instrument_id=kwargs.get("exchange_instrument_id"),
@@ -1324,19 +1353,36 @@ class IiflRequestDataStock(IiflRequestData):
         }
         return self.request("cancel_all_segment", body=body, operation_kind="write")
 
-    def place_bracket_order(self, payload: Mapping[str, Any]) -> RequestData:
+    def place_bracket_order(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        client_id: str | None = None,
+    ) -> RequestData:
         """Call official `POST /interactive/orders/bracket`."""
         if not isinstance(payload, Mapping) or not payload:
             raise ContractError("[IIFL] place_bracket_order requires a non-empty Mapping payload")
-        return self.request("place_bracket_order", body=dict(payload), operation_kind="write")
+        body = {**self._dealer_client_params(client_id), **dict(payload)}
+        return self.request("place_bracket_order", body=body, operation_kind="write")
 
-    def modify_bracket_order(self, payload: Mapping[str, Any]) -> RequestData:
+    def modify_bracket_order(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        client_id: str | None = None,
+    ) -> RequestData:
         """Call official `PUT /interactive/orders/bracket`."""
         if not isinstance(payload, Mapping) or not payload:
             raise ContractError("[IIFL] modify_bracket_order requires a non-empty Mapping payload")
-        return self.request("modify_bracket_order", body=dict(payload), operation_kind="write")
+        body = {**self._dealer_client_params(client_id), **dict(payload)}
+        return self.request("modify_bracket_order", body=body, operation_kind="write")
 
-    def cancel_bracket_order(self, app_order_id: str | int) -> RequestData:
+    def cancel_bracket_order(
+        self,
+        app_order_id: str | int,
+        *,
+        client_id: str | None = None,
+    ) -> RequestData:
         """Call official `DELETE /interactive/orders/bracket?boEntryOrderId=...`."""
         if isinstance(app_order_id, bool):
             raise ContractError("[IIFL] boEntryOrderId must not be a boolean")
@@ -1345,19 +1391,31 @@ class IiflRequestDataStock(IiflRequestData):
         )
         if not oid_str:
             raise ContractError("[IIFL] cancel_bracket_order requires non-empty app_order_id")
+        params = {"boEntryOrderId": oid_str, **self._dealer_client_params(client_id)}
         return self.request(
             "cancel_bracket_order",
-            params={"boEntryOrderId": oid_str},
+            params=params,
             operation_kind="write",
         )
 
-    def place_cover_order(self, payload: Mapping[str, Any]) -> RequestData:
+    def place_cover_order(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        client_id: str | None = None,
+    ) -> RequestData:
         """Call official `POST /interactive/orders/cover`."""
         if not isinstance(payload, Mapping) or not payload:
             raise ContractError("[IIFL] place_cover_order requires a non-empty Mapping payload")
-        return self.request("place_cover_order", body=dict(payload), operation_kind="write")
+        body = {**self._dealer_client_params(client_id), **dict(payload)}
+        return self.request("place_cover_order", body=body, operation_kind="write")
 
-    def exit_cover_order(self, app_order_id: str | int) -> RequestData:
+    def exit_cover_order(
+        self,
+        app_order_id: str | int,
+        *,
+        client_id: str | None = None,
+    ) -> RequestData:
         """Call official `PUT /interactive/orders/cover` (`{"appOrderID": ...}`)."""
         if isinstance(app_order_id, bool):
             raise ContractError("[IIFL] appOrderID must not be a boolean")
@@ -1367,9 +1425,10 @@ class IiflRequestDataStock(IiflRequestData):
         if not oid_str:
             raise ContractError("[IIFL] exit_cover_order requires non-empty app_order_id")
         oid_wire: int | str = int(oid_str) if oid_str.isdigit() else oid_str
+        body = {"appOrderID": oid_wire, **self._dealer_client_params(client_id)}
         return self.request(
             "exit_cover_order",
-            body={"appOrderID": oid_wire},
+            body=body,
             operation_kind="write",
         )
 
