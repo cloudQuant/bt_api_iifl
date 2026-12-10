@@ -75,6 +75,7 @@ from bt_api_iifl.normalization import (
     parse_iifl_timestamp_utc,
     resolve_iifl_order_qty,
     to_decimal,
+    validate_iifl_decimal_bounds,
     validate_iifl_quantity_unit,
 )
 from bt_api_iifl.symbol_codec import IiflSymbolCodec
@@ -743,6 +744,13 @@ class IiflDirectWriteProvider:
         stop_price: Decimal | None,
         spec: InstrumentSpec | None,
     ) -> tuple[str, str] | None:
+        try:
+            if price is not None:
+                validate_iifl_decimal_bounds(price, raw=price)
+            if stop_price is not None:
+                validate_iifl_decimal_bounds(stop_price, raw=stop_price)
+        except ContractError as exc:
+            return ("e-request-0001", str(exc))
         if spec is None or spec.tick_size <= Decimal("0"):
             return None
         if price is not None and price > Decimal("0") and (price % spec.tick_size) != Decimal("0"):

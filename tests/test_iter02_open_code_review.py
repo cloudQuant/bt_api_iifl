@@ -608,4 +608,163 @@ def test_ocr04_cross_loop_async_refresh_prewire_write_refresh_expired_cutoff_and
         asyncio.run(no_refresh_feed.aclose())
 
 
+def test_ocr05_decimal_exponent_bounds_and_same_second_natural_fill_cursor_monotonicity() -> None:
+    from dataclasses import dataclass
+
+    from bt_api_base.contracts.models import OrderRequest
+
+    from bt_api_iifl.live_route_driver import IiflLiveRouteDriver
+    from bt_api_iifl.manifest import build_manifest
+    from bt_api_iifl.normalization import (
+        derive_xts_order_unique_id,
+        natural_fill_id_key,
+        parse_iifl_fills_cursor,
+        to_decimal,
+    )
+
+    # 1. Astronomical Decimal exponents & oversized strings fail closed in O(1)
+    with pytest.raises(ContractError):
+        to_decimal("1e9999999")
+    with pytest.raises(ContractError):
+        to_decimal("9" * 100)
+    with pytest.raises(ContractError):
+        to_decimal(Decimal("1E+1000000"))
+    with pytest.raises(ContractError):
+        parse_iifl_fills_cursor("1700000000000:99\r\n")
+    with pytest.raises(ContractError):
+        derive_xts_order_unique_id("coid\n1")
+
+    assert natural_fill_id_key("99") < natural_fill_id_key("100")
+    assert natural_fill_id_key("EXEC9") < natural_fill_id_key("EXEC10")
+
+    # 2. Pre-built huge-exponent Decimal in OrderRequest rejected cleanly without CPU hang
+    feed_w = build_golden_mock_feed()
+    try:
+        writer = IiflDirectWriteProvider(
+            feed_w,
+            route="IIFL___STK",
+            spec_resolver=build_default_iifl_specs("STK").get,
+        )
+        bad_qty = writer.send_single_write(
+            _make_grant(writer, "ocr05-qty", "coid-huge-qty"),
+            "place_order",
+            OrderRequest(
+                symbol="NSECM:RELIANCE-EQ",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("1E+80"),
+                quantity_unit="shares",
+                price=Decimal("1280.00"),
+            ),
+        )
+        assert bad_qty.status == WriteStatus.DEFINITE_REJECT
+
+        bad_px = writer.send_single_write(
+            _make_grant(writer, "ocr05-px", "coid-huge-px"),
+            "place_order",
+            OrderRequest(
+                symbol="NSECM:RELIANCE-EQ",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=Decimal("10"),
+                quantity_unit="shares",
+                price=Decimal("1E+80"),
+            ),
+        )
+        assert bad_px.status == WriteStatus.DEFINITE_REJECT
+    finally:
+        asyncio.run(feed_w.aclose())
+
+    # 3. Same-second fills ("99", "100", "EXEC9", "EXEC10") sort & paginate without loop/duplication
+    def _trades_router(req: httpx.Request) -> httpx.Response | None:
+        if req.url.path == "/interactive/orders/trades":
+            return httpx.Response(
+                200,
+                json={
+                    "type": "success",
+                    "result": [
+                        {
+                            "AppOrderID": 9001,
+                            "ExchangeSegment": "NSECM",
+                            "ExchangeInstrumentID": 2885,
+                            "TradingSymbol": "RELIANCE-EQ",
+                            "OrderSide": "BUY",
+                            "ExecutionID": "100",
+                            "LastTradedPrice": 1281.0,
+                            "LastTradedQuantity": 5,
+                            "LastExecutionTransactTime": "10-12-2026 10:15:30",
+                        },
+                        {
+                            "AppOrderID": 9001,
+                            "ExchangeSegment": "NSECM",
+                            "ExchangeInstrumentID": 2885,
+                            "TradingSymbol": "RELIANCE-EQ",
+                            "OrderSide": "BUY",
+                            "ExecutionID": "99",
+                            "LastTradedPrice": 1280.0,
+                            "LastTradedQuantity": 5,
+                            "LastExecutionTransactTime": "10-12-2026 10:15:30",
+                        },
+                        {
+                            "AppOrderID": 9002,
+                            "ExchangeSegment": "NSECM",
+                            "ExchangeInstrumentID": 2885,
+                            "TradingSymbol": "RELIANCE-EQ",
+                            "OrderSide": "SELL",
+                            "ExecutionID": "EXEC10",
+                            "LastTradedPrice": 1283.0,
+                            "LastTradedQuantity": 5,
+                            "LastExecutionTransactTime": "10-12-2026 10:15:31",
+                        },
+                        {
+                            "AppOrderID": 9002,
+                            "ExchangeSegment": "NSECM",
+                            "ExchangeInstrumentID": 2885,
+                            "TradingSymbol": "RELIANCE-EQ",
+                            "OrderSide": "SELL",
+                            "ExecutionID": "EXEC9",
+                            "LastTradedPrice": 1282.0,
+                            "LastTradedQuantity": 5,
+                            "LastExecutionTransactTime": "10-12-2026 10:15:31",
+                        },
+                    ],
+                },
+            )
+        return None
+
+    @dataclass
+    class _LiveMockCfg:
+        route: str = "IIFL___STK"
+        account_id: str = "IIFL0001"
+        environment: str = "live"
+        write_enabled: bool = False
+
+    manifest = build_manifest()
+    t_feed = build_golden_mock_feed(custom_handler=_trades_router)
+    drv = IiflLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["IIFL___STK"],
+        route_config=_LiveMockCfg(),
+        feed=t_feed,
+    )
+    try:
+        fills, cur1 = drv.fetch_fills("IIFL0001")
+        assert [f.fill_id for f in fills] == ["99", "100", "EXEC9", "EXEC10"]
+        assert cur1 is not None and cur1.endswith(":EXEC10")
+
+        # Re-polling with terminal cursor returns 0 duplicate fills
+        fills_again, cur2 = drv.fetch_fills("IIFL0001", cursor=cur1)
+        assert fills_again == ()
+        assert cur2 == cur1
+
+        # Mid-second cursor ":99" yields ["100", "EXEC9", "EXEC10"] without skipping "100"
+        first_ms = int(fills[0].occurred_at_utc.timestamp() * 1000)
+        after_99, _ = drv.fetch_fills("IIFL0001", cursor=f"{first_ms}:99")
+        assert [f.fill_id for f in after_99] == ["100", "EXEC9", "EXEC10"]
+    finally:
+        drv.close()
+        asyncio.run(t_feed.aclose())
+
+
+
 

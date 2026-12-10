@@ -86,6 +86,7 @@ from bt_api_iifl.instrument_rules import project_iifl_instrument_rules
 from bt_api_iifl.normalization import (
     derive_xts_order_unique_id,
     is_fill_after_cursor,
+    natural_fill_id_key,
     normalize_iifl_compression,
     parse_iifl_fills_cursor,
     parse_iifl_timestamp_utc,
@@ -1123,7 +1124,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
                 )
                 matching.append((exec_ms, snap))
 
-            matching.sort(key=lambda it: (it[0], it[1].fill_id))
+            matching.sort(key=lambda it: (it[0], natural_fill_id_key(it[1].fill_id)))
             fills_out = tuple(it[1] for it in matching)
             next_cur = f"{matching[-1][0]}:{matching[-1][1].fill_id}" if matching else cursor
             return fills_out, next_cur
@@ -1138,7 +1139,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
                     exec_ms=ms, fill_id=f.fill_id, cursor_ms=cur_ms, cursor_fid=cur_fid
                 ):
                     paper_matching.append((ms, f))
-        paper_matching.sort(key=lambda it: (it[0], it[1].fill_id))
+        paper_matching.sort(key=lambda it: (it[0], natural_fill_id_key(it[1].fill_id)))
         out_p = tuple(it[1] for it in paper_matching)
         next_p = (
             f"{paper_matching[-1][0]}:{paper_matching[-1][1].fill_id}" if paper_matching else cursor

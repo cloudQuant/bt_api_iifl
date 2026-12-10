@@ -109,6 +109,8 @@ __all__ = [
     "ALLOWED_IIFL_QUANTITY_UNITS",
     "IIFL_KLINE_COMPRESSIONS",
     "IIFL_MAX_ORDER_UNIQUE_ID_LEN",
+    "MAX_IIFL_DECIMAL_EXPONENT",
+    "MAX_IIFL_DECIMAL_STR_LEN",
     "MAX_XTS_OHLC_CANDLES",
     "MAX_XTS_TEXT_PAYLOAD_BYTES",
     "build_iifl_normalization_spec",
@@ -116,6 +118,7 @@ __all__ = [
     "derive_xts_order_unique_id",
     "format_xts_ohlc_datetime",
     "is_fill_after_cursor",
+    "natural_fill_id_key",
     "normalize_iifl_compression",
     "parse_iifl_fills_cursor",
     "parse_iifl_timestamp_utc",
@@ -123,10 +126,15 @@ __all__ = [
     "resolve_iifl_order_qty",
     "to_decimal",
     "try_parse_iifl_timestamp_utc",
+    "validate_iifl_decimal_bounds",
     "validate_iifl_quantity_unit",
 ]
 
+MAX_IIFL_DECIMAL_STR_LEN = 64
+MAX_IIFL_DECIMAL_EXPONENT = 28
+
 _NUMERIC_EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_NATURAL_CHUNK_RE = re.compile(r"(\d+)")
 
 
 def build_iifl_normalization_spec() -> VenueNormalizationSpec:
@@ -140,32 +148,51 @@ def build_iifl_normalization_spec() -> VenueNormalizationSpec:
     )
 
 
+def validate_iifl_decimal_bounds(dec: Decimal, *, raw: Any = None) -> Decimal:
+    """Reject non-finite or astronomical-exponent `Decimal` values before `%` / integral ops."""
+    shown = dec if raw is None else raw
+    if not dec.is_finite():
+        raise ContractError(f"[IIFL] Non-finite numeric value {shown!r}")
+    exp = dec.as_tuple().exponent
+    if (
+        not isinstance(exp, int)
+        or abs(exp) > MAX_IIFL_DECIMAL_EXPONENT
+        or abs(dec.adjusted()) > MAX_IIFL_DECIMAL_EXPONENT
+    ):
+        raise ContractError(
+            f"[IIFL] Numeric value {shown!r} exceeds maximum supported precision/magnitude"
+        )
+    return dec
+
+
 def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
-    """Convert numeric/string input to exact finite `Decimal` without binary float drift."""
+    """Convert numeric/string input to exact finite bounded `Decimal` without float drift."""
     if raw is None or isinstance(raw, bool):
         if default is None:
             raise ContractError(f"[IIFL] Cannot convert {raw!r} to Decimal")
         return Decimal(default)
     if isinstance(raw, Decimal):
-        if not raw.is_finite():
-            raise ContractError(f"[IIFL] Non-finite Decimal value: {raw!r}")
-        return raw
+        return validate_iifl_decimal_bounds(raw, raw=raw)
     if isinstance(raw, int):
-        return Decimal(raw)
+        if raw.bit_length() > 96:
+            raise ContractError(f"[IIFL] Integer {raw!r} exceeds maximum supported magnitude")
+        return validate_iifl_decimal_bounds(Decimal(raw), raw=raw)
     text = str(raw) if isinstance(raw, float) else str(raw).strip()
     if not text:
         if default is None:
             raise ContractError("[IIFL] Empty string cannot convert to Decimal")
         return Decimal(default)
+    if len(text) > MAX_IIFL_DECIMAL_STR_LEN:
+        raise ContractError(
+            f"[IIFL] Decimal string exceeds {MAX_IIFL_DECIMAL_STR_LEN} characters"
+        )
     try:
         dec = Decimal(text)
     except InvalidOperation as exc:
         if default is None:
             raise ContractError(f"[IIFL] Invalid Decimal text {raw!r}") from exc
         return Decimal(default)
-    if not dec.is_finite():
-        raise ContractError(f"[IIFL] Non-finite numeric value {raw!r}")
-    return dec
+    return validate_iifl_decimal_bounds(dec, raw=raw)
 
 
 def try_parse_iifl_timestamp_utc(raw_ts: Any) -> datetime | None:
@@ -381,14 +408,14 @@ def resolve_iifl_order_qty(
 ) -> tuple[int, Decimal]:
     """Convert `OrderRequest` quantity into exact XTS integer `orderQuantity`."""
     lot_size = spec.lot_size if spec is not None and spec.lot_size > Decimal("0") else Decimal("1")
-    qty = request.quantity
+    qty = validate_iifl_decimal_bounds(request.quantity, raw=request.quantity)
     if qty <= Decimal("0"):
         raise ContractError("[IIFL] Order quantity must be > 0")
     if qty != qty.to_integral_value():
         raise ContractError(f"[IIFL] IIFL XTS orderQuantity must be a positive integer, got {qty}")
 
     if request.quantity_unit == "lots":
-        wire_dec = qty * lot_size
+        wire_dec = validate_iifl_decimal_bounds(qty * lot_size, raw=qty)
         if wire_dec != wire_dec.to_integral_value():
             raise ContractError(f"[IIFL] Computed wire orderQuantity {wire_dec} is not an integer")
         if spec is not None and spec.max_qty is not None and wire_dec > spec.max_qty:
@@ -412,15 +439,28 @@ def derive_xts_order_unique_id(
     explicit_unique_id: str | None = None,
 ) -> str:
     """Derive a valid XTS `orderUniqueIdentifier` (`<= 20` chars `[A-Za-z0-9_-]`)."""
-    if explicit_unique_id is not None and str(explicit_unique_id).strip():
-        cleaned = str(explicit_unique_id).strip()
-        if not _UNIQUE_ID_RE.match(cleaned):
-            raise ContractError(
-                "[IIFL] orderUniqueIdentifier must be 1..20 ASCII [A-Za-z0-9_-] characters, "
-                f"got {explicit_unique_id!r}"
-            )
-        return cleaned
+    if explicit_unique_id is not None:
+        raw_exp = str(explicit_unique_id)
+        for ch in raw_exp:
+            if ord(ch) < 32 or ord(ch) == 127:
+                raise ContractError(
+                    "[IIFL] orderUniqueIdentifier contains forbidden ASCII control character"
+                )
+        if raw_exp.strip():
+            cleaned = raw_exp.strip()
+            if not _UNIQUE_ID_RE.match(cleaned):
+                raise ContractError(
+                    "[IIFL] orderUniqueIdentifier must be 1..20 ASCII [A-Za-z0-9_-] characters, "
+                    f"got {explicit_unique_id!r}"
+                )
+            return cleaned
 
+    if client_order_id is not None:
+        for ch in str(client_order_id):
+            if ord(ch) < 32 or ord(ch) == 127:
+                raise ContractError(
+                    "[IIFL] client_order_id contains forbidden ASCII control character"
+                )
     if not client_order_id or not client_order_id.strip():
         return "btapi-default"
     raw = client_order_id.strip()
@@ -429,11 +469,33 @@ def derive_xts_order_unique_id(
     return "BT" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:18].upper()
 
 
+def natural_fill_id_key(fill_id: str) -> tuple[tuple[int, int, str], ...]:
+    """Total-order natural sort key for numeric (`99 < 100`) & mixed (`EXEC9 < EXEC10`) IDs."""
+    text = str(fill_id or "").strip()
+    if not text:
+        return ((1, 0, ""),)
+    out: list[tuple[int, int, str]] = []
+    for chunk in _NATURAL_CHUNK_RE.split(text):
+        if not chunk:
+            continue
+        if chunk.isdigit():
+            out.append((0, int(chunk), chunk))
+        else:
+            out.append((1, 0, chunk))
+    return tuple(out) if out else ((1, 0, text),)
+
+
 def parse_iifl_fills_cursor(cursor: str | None) -> tuple[int, str]:
     """Parse `<epoch_ms>:<fill_id>` cursor for monotonic fill pagination."""
-    if cursor is None or not cursor.strip():
+    if cursor is None:
         return (0, "")
-    raw = cursor.strip()
+    raw_cursor = str(cursor)
+    for ch in raw_cursor:
+        if ord(ch) < 32 or ord(ch) == 127:
+            raise ContractError("[IIFL] fills cursor contains forbidden ASCII control character")
+    if not raw_cursor.strip():
+        return (0, "")
+    raw = raw_cursor.strip()
     if ":" not in raw:
         raise ContractError(
             f"[IIFL] Invalid fills cursor {cursor!r}; expected '<epoch_ms>:<fill_id>'"
@@ -459,6 +521,4 @@ def is_fill_after_cursor(
         return True
     if exec_ms < cursor_ms:
         return False
-    if fill_id.isdigit() and cursor_fid.isdigit():
-        return int(fill_id) > int(cursor_fid)
-    return fill_id > cursor_fid
+    return natural_fill_id_key(fill_id) > natural_fill_id_key(cursor_fid)
