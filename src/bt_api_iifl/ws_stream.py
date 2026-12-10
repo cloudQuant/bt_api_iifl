@@ -29,6 +29,7 @@ import contextlib
 import importlib
 import json
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -226,6 +227,7 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
         self._connect_network = bool(connect_network)
         self._socketio_client_factory = socketio_client_factory
         self._codec = IiflSymbolCodec("STK")
+        self._max_dedup_keys = max(64, int(max_buffer_size))
         self._engine = UnifiedWsStream(
             route=self.route,
             account_id=account_id,
@@ -238,6 +240,7 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
         self._market_sio: Any | None = None
         self._interactive_topics: set[str] = set()
         self._market_topics: dict[str, tuple[int, str]] = {}
+        self._seen_dedup_keys: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     @property
     def stream_epoch(self) -> str:
@@ -269,22 +272,38 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
         with self._lock:
             if self._started:
                 return
-            if self._connect_network:
-                factory = self._resolve_socketio_factory()
-                if factory is None:
-                    raise CapabilityNotSupportedError(
-                        f"[{self.route}] IIFL Blaze XTS streaming uses Socket.IO framing "
-                        "(/interactive/socket.io & /apimarketdata/socket.io); install optional "
-                        "'python-socketio[client]' or inject socketio_client_factory"
-                    )
-                if self._feed is None:
-                    raise ContractError("[IIFL] Network Socket.IO stream requires a bound feed")
+            if not self._connect_network:
                 self._engine.start()
                 self._started = True
-                self._connect_interactive_sio_locked(factory)
                 return
-            self._engine.start()
-            self._started = True
+            factory = self._resolve_socketio_factory()
+            if factory is None:
+                raise CapabilityNotSupportedError(
+                    f"[{self.route}] IIFL Blaze XTS streaming uses Socket.IO framing "
+                    "(/interactive/socket.io & /apimarketdata/socket.io); install optional "
+                    "'python-socketio[client]' or inject socketio_client_factory"
+                )
+            if self._feed is None:
+                raise ContractError("[IIFL] Network Socket.IO stream requires a bound feed")
+
+        sio = self._build_and_connect_interactive_sio(factory)
+        with self._lock:
+            if self._started:
+                with contextlib.suppress(Exception):
+                    sio.disconnect()
+                return
+            try:
+                self._engine.start()
+                self._interactive_sio = sio
+                self._started = True
+            except BaseException:
+                self._started = False
+                self._interactive_sio = None
+                with contextlib.suppress(Exception):
+                    sio.disconnect()
+                with contextlib.suppress(Exception):
+                    self._engine.stop()
+                raise
 
     def stop(self) -> None:
         with self._lock:
@@ -299,7 +318,7 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
                     client.disconnect()
         self._engine.stop()
 
-    def _connect_interactive_sio_locked(self, factory: Callable[..., Any]) -> None:
+    def _build_and_connect_interactive_sio(self, factory: Callable[..., Any]) -> Any:
         assert self._feed is not None
         query = urlencode(self._feed.get_socketio_auth_query(api_domain="interactive"))
         sio = factory(reconnection=True, logger=False, engineio_logger=False)
@@ -319,19 +338,26 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
                 reason="iifl_interactive_socketio_disconnect"
             ),
         )
-        sio.connect(
-            f"{self._ws_url}/?{query}",
-            socketio_path=INTERACTIVE_SOCKETIO_PATH.lstrip("/"),
-            transports=["websocket"],
-        )
-        self._interactive_sio = sio
+        try:
+            sio.connect(
+                f"{self._ws_url}/?{query}",
+                socketio_path=INTERACTIVE_SOCKETIO_PATH.lstrip("/"),
+                transports=["websocket"],
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                sio.disconnect()
+            raise
+        return sio
 
-    def _ensure_market_sio_locked(self, factory: Callable[..., Any]) -> None:
-        if self._market_sio is not None:
-            return
-        if self._feed is None:
+    def _ensure_market_sio(self, factory: Callable[..., Any]) -> None:
+        with self._lock:
+            if self._market_sio is not None:
+                return
+            feed = self._feed
+        if feed is None:
             raise ContractError("[IIFL] Market Data Socket.IO requires a bound feed")
-        query = urlencode(self._feed.get_socketio_auth_query(api_domain="marketdata"))
+        query = urlencode(feed.get_socketio_auth_query(api_domain="marketdata"))
         sio = factory(reconnection=True, logger=False, engineio_logger=False)
         for ev in (
             "1501-json-full",
@@ -348,12 +374,22 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
                 reason="iifl_marketdata_socketio_disconnect"
             ),
         )
-        sio.connect(
-            f"{self._ws_url}/?{query}",
-            socketio_path=MARKET_DATA_SOCKETIO_PATH.lstrip("/"),
-            transports=["websocket"],
-        )
-        self._market_sio = sio
+        try:
+            sio.connect(
+                f"{self._ws_url}/?{query}",
+                socketio_path=MARKET_DATA_SOCKETIO_PATH.lstrip("/"),
+                transports=["websocket"],
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                sio.disconnect()
+            raise
+        with self._lock:
+            if self._market_sio is None and self._started:
+                self._market_sio = sio
+            else:
+                with contextlib.suppress(Exception):
+                    sio.disconnect()
 
     def _ack_interactive_topics(self) -> None:
         with self._lock:
@@ -397,25 +433,31 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
                 "'1501:<SYM>' | '1502:<SYM>' | '1505:<SYM>' | '1512:<SYM>' | 'ticker:<SYM>'"
             )
 
+        if self._connect_network and market_batch:
+            with self._lock:
+                if not self._started:
+                    raise ContractError(
+                        f"[{self.route}] Stream must be started before network subscription"
+                    )
+            factory = self._resolve_socketio_factory()
+            if factory is None:
+                raise CapabilityNotSupportedError(
+                    f"[{self.route}] python-socketio is required for network Market Data stream"
+                )
+            self._ensure_market_sio(factory)
+            feed = self._feed
+            if feed is not None:
+                by_code: dict[int, list[str]] = {}
+                for _tk, code, canon in market_batch:
+                    by_code.setdefault(code, []).append(canon)
+                for code, syms in by_code.items():
+                    feed.subscribe_market_data(syms, xts_message_code=code)
+
         with self._lock:
             for t in interactive_batch:
                 self._interactive_topics.add(t)
             for t_key, code, canon in market_batch:
                 self._market_topics[t_key] = (code, canon)
-
-            if self._connect_network and market_batch:
-                factory = self._resolve_socketio_factory()
-                if factory is None:
-                    raise CapabilityNotSupportedError(
-                        f"[{self.route}] python-socketio is required for network Market Data stream"
-                    )
-                self._ensure_market_sio_locked(factory)
-                if self._feed is not None:
-                    by_code: dict[int, list[str]] = {}
-                    for _tk, code, canon in market_batch:
-                        by_code.setdefault(code, []).append(canon)
-                    for code, syms in by_code.items():
-                        self._feed.subscribe_market_data(syms, xts_message_code=code)
 
         all_topics = [*interactive_batch, *(m[0] for m in market_batch)]
         m_keys = market_batch_keys(market_batch)
@@ -423,6 +465,29 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
             if (not self._connect_network) or (t in m_keys) or (self._interactive_sio is not None):
                 self._engine.record_subscription_ack(t)
         return self._engine.subscribe(all_topics, ack_timeout_sec=ack_timeout_sec)
+
+    def _ingest_deduplicated(
+        self,
+        payload: object,
+        *,
+        dedup_key: str,
+        coalesceable: bool,
+        session_generation: int,
+    ) -> StreamEventEnvelope | None:
+        epoch_key = (self._engine.stream_epoch, dedup_key)
+        with self._lock:
+            if epoch_key in self._seen_dedup_keys:
+                self._seen_dedup_keys.move_to_end(epoch_key)
+                return None
+            self._seen_dedup_keys[epoch_key] = None
+            while len(self._seen_dedup_keys) > self._max_dedup_keys:
+                self._seen_dedup_keys.popitem(last=False)
+        return self._engine.ingest_event(
+            payload,
+            dedup_key=dedup_key,
+            coalesceable=coalesceable,
+            session_generation=session_generation,
+        )
 
     def ingest_interactive_event(
         self,
@@ -452,25 +517,25 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
                     f"order:{ord_snap.order_id}:{ord_snap.status.value}:"
                     f"{ord_snap.filled_quantity}:{ord_snap.price}"
                 )
-                emitted.append(
-                    self._engine.ingest_event(
-                        ord_snap,
-                        dedup_key=dedup,
-                        coalesceable=False,
-                        session_generation=gen,
-                    )
+                env = self._ingest_deduplicated(
+                    ord_snap,
+                    dedup_key=dedup,
+                    coalesceable=False,
+                    session_generation=gen,
                 )
+                if env is not None:
+                    emitted.append(env)
         elif ev in {"trade", "trades"}:
             fill_snap = self._project_ws_trade(row)
             if fill_snap is not None:
-                emitted.append(
-                    self._engine.ingest_event(
-                        fill_snap,
-                        dedup_key=f"fill:{fill_snap.fill_id}",
-                        coalesceable=False,
-                        session_generation=gen,
-                    )
+                env = self._ingest_deduplicated(
+                    fill_snap,
+                    dedup_key=f"fill:{fill_snap.fill_id}",
+                    coalesceable=False,
+                    session_generation=gen,
                 )
+                if env is not None:
+                    emitted.append(env)
         elif ev in {"position", "positions", "tradeconversion"}:
             pos_snap = self._project_ws_position(row)
             if pos_snap is not None:
@@ -478,14 +543,14 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
                     f"pos:{pos_snap.symbol}:{pos_snap.position_side}:"
                     f"{pos_snap.quantity}:{pos_snap.avg_entry_price}"
                 )
-                emitted.append(
-                    self._engine.ingest_event(
-                        pos_snap,
-                        dedup_key=dedup_pos,
-                        coalesceable=False,
-                        session_generation=gen,
-                    )
+                env = self._ingest_deduplicated(
+                    pos_snap,
+                    dedup_key=dedup_pos,
+                    coalesceable=False,
+                    session_generation=gen,
                 )
+                if env is not None:
+                    emitted.append(env)
         return emitted
 
     def ingest_marketdata_event(
@@ -505,17 +570,27 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
         gen = self._current_generation()
         if isinstance(parsed, BarSnapshot):
             ts_ms = int(parsed.open_time_utc.timestamp() * 1000)
-            return self._engine.ingest_event(
+            bar_dedup = (
+                f"bar:{parsed.symbol}:{ts_ms}:{parsed.open}:{parsed.high}:"
+                f"{parsed.low}:{parsed.close}:{parsed.volume}"
+            )
+            return self._ingest_deduplicated(
                 parsed,
-                dedup_key=f"bar:{parsed.symbol}:{ts_ms}",
+                dedup_key=bar_dedup,
                 coalesceable=False,
                 session_generation=gen,
             )
-        kind = "depth" if isinstance(parsed, OrderBookSnapshot) else "ticker"
         ts_ms = int(parsed.observed_at_utc.timestamp() * 1000)
-        return self._engine.ingest_event(
+        if isinstance(parsed, OrderBookSnapshot):
+            dedup_key = f"depth:{parsed.symbol}:{ts_ms}:{parsed.bids}:{parsed.asks}"
+        else:
+            dedup_key = (
+                f"ticker:{parsed.symbol}:{ts_ms}:{parsed.last_price}:"
+                f"{parsed.bid_price}:{parsed.ask_price}:{parsed.bid_size}:{parsed.ask_size}"
+            )
+        return self._ingest_deduplicated(
             parsed,
-            dedup_key=f"{kind}:{parsed.symbol}:{ts_ms}",
+            dedup_key=dedup_key,
             coalesceable=True,
             session_generation=gen,
         )
@@ -539,7 +614,7 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
 
     def _project_ws_trade(self, row: Mapping[str, Any]) -> FillSnapshot | None:
         fid = str(row.get("ExecutionID") or row.get("TradeID") or "").strip()
-        oid = str(row.get("AppOrderID") or "").strip()
+        oid = str(row.get("AppOrderID") or row.get("appOrderID") or "").strip()
         resolved = resolve_row_canonical_symbol(row)
         if not fid or not oid or not resolved:
             return None

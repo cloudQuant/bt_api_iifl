@@ -36,6 +36,7 @@ from bt_api_iifl.errors import IiflErrorTranslator, redact_iifl_sensitive_data
 from bt_api_iifl.feeds.stock import IiflRequestDataStock
 from bt_api_iifl.live_route_driver import IiflLiveRouteDriver, create_iifl_live_route_driver
 from bt_api_iifl.manifest import build_manifest
+from bt_api_iifl.ws_stream import IiflSocketIoStreamAdapter
 from tests.conftest import DEMO_INTERACTIVE_JWT, build_golden_mock_feed, load_golden_json
 
 
@@ -520,3 +521,83 @@ def test_bhs05_bse_string_zero_holding_fractional_epoch_and_none_fallbacks() -> 
     )
     with pytest.raises(MalformedPayloadError):
         empty_bar.init_data()
+
+
+def test_bhs06_socketio_partial_startup_rollback_and_intrasecond_tick_dedup() -> None:
+    feed = build_golden_mock_feed()
+    try:
+        attempts = 0
+
+        class _FlakySioClient:
+            def __init__(self, **_kwargs: object) -> None:
+                self.disconnected = False
+
+            def on(self, _event: str, _handler: object) -> None:
+                return None
+
+            def connect(
+                self,
+                _url: str,
+                *,
+                socketio_path: str,
+                transports: list[str],
+            ) -> None:
+                nonlocal attempts
+                del socketio_path, transports
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError("simulated Socket.IO handshake failure")
+
+            def disconnect(self) -> None:
+                self.disconnected = True
+
+        stream = IiflSocketIoStreamAdapter(
+            "IIFL___STK",
+            feed=feed,
+            connect_network=True,
+            socketio_client_factory=_FlakySioClient,
+        )
+        with pytest.raises(RuntimeError):
+            stream.start()
+        assert stream.is_healthy is False
+
+        stream.start()
+        try:
+            assert stream.is_healthy is True
+
+            t1 = {
+                "ExchangeSegment": 1,
+                "ExchangeInstrumentID": 2885,
+                "ExchangeTimeStamp": 1733802300,
+                "Touchline": {
+                    "LastTradedPrice": 1285.50,
+                    "LastUpdateTime": 1733802300,
+                    "BidInfo": {"Price": 1285.45, "Size": 100},
+                    "AskInfo": {"Price": 1285.55, "Size": 100},
+                },
+            }
+            t2 = {
+                "ExchangeSegment": 1,
+                "ExchangeInstrumentID": 2885,
+                "ExchangeTimeStamp": 1733802300,
+                "Touchline": {
+                    "LastTradedPrice": 1286.10,
+                    "LastUpdateTime": 1733802300,
+                    "BidInfo": {"Price": 1286.05, "Size": 120},
+                    "AskInfo": {"Price": 1286.15, "Size": 90},
+                },
+            }
+            ev1 = stream.ingest_marketdata_event("1501-json-full", t1)
+            ev2 = stream.ingest_marketdata_event("1501-json-full", t2)
+            ev2_dup = stream.ingest_marketdata_event("1501-json-full", t2)
+            assert ev1 is not None
+            assert ev2 is not None
+            assert ev2_dup is None
+            assert ev1.dedup_key != ev2.dedup_key
+            assert ev2.sequence > ev1.sequence
+            page = stream.poll_events(after_sequence=0, limit=10)
+            assert len(page.events) == 2
+        finally:
+            stream.stop()
+    finally:
+        feed.disconnect()
