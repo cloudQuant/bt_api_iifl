@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import os
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -226,7 +227,9 @@ class IiflRequestData(Feed, RestFeedMixin):
                 transport=async_transport,
             )
             self._retired_async_engines: list[AsyncHttpEngine] = []
-            self._async_refresh_lock: asyncio.Lock | None = None
+            self._async_refresh_locks: weakref.WeakKeyDictionary[
+                asyncio.AbstractEventLoop, asyncio.Lock
+            ] = weakref.WeakKeyDictionary()
             self._wire_local = threading.local()
             self._is_closed = False
             self._connected = True
@@ -344,9 +347,12 @@ class IiflRequestData(Feed, RestFeedMixin):
                 return True
             if not use_refresh or not self.can_refresh_session(api_domain=api_domain):
                 return False
-            resp = (
-                self.login_market_data() if api_domain == "marketdata" else self.login_interactive()
-            )
+            with self._suspend_wire_tracker():
+                resp = (
+                    self.login_market_data()
+                    if api_domain == "marketdata"
+                    else self.login_interactive()
+                )
             raw = resp.get_input_data()
             return is_iifl_payload_success(raw, operation_kind="read") and self.has_credentials(
                 api_domain=api_domain,
@@ -435,6 +441,15 @@ class IiflRequestData(Feed, RestFeedMixin):
         finally:
             self._wire_local.tracker = prev
 
+    @contextlib.contextmanager
+    def _suspend_wire_tracker(self) -> Iterator[None]:
+        prev = getattr(self._wire_local, "tracker", None)
+        self._wire_local.tracker = None
+        try:
+            yield
+        finally:
+            self._wire_local.tracker = prev
+
     def _mark_wire_entered(self) -> None:
         tracker = getattr(self._wire_local, "tracker", None)
         if isinstance(tracker, WireEntryTracker):
@@ -512,11 +527,12 @@ class IiflRequestData(Feed, RestFeedMixin):
             if not self.can_refresh_session(api_domain=api_domain):
                 return False
             try:
-                resp = (
-                    self.login_market_data()
-                    if api_domain == "marketdata"
-                    else self.login_interactive()
-                )
+                with self._suspend_wire_tracker():
+                    resp = (
+                        self.login_market_data()
+                        if api_domain == "marketdata"
+                        else self.login_interactive()
+                    )
                 raw = resp.get_input_data()
                 ok = is_iifl_payload_success(raw, operation_kind="read")
                 return ok and self.has_credentials(api_domain=api_domain)
@@ -560,7 +576,7 @@ class IiflRequestData(Feed, RestFeedMixin):
         if (
             include_authorization
             and allow_auth_refresh
-            and operation_kind == "read"
+            and operation_kind in {"read", "write"}
             and self._auto_refresh_token
             and resolved_domain in {"interactive", "marketdata"}
         ):
@@ -582,6 +598,18 @@ class IiflRequestData(Feed, RestFeedMixin):
 
         with self._session_lock:
             used_token = resolve_domain_token(self._credential_binding, api_domain=resolved_domain)
+            used_issued_at = self._issued_at_for_domain_locked(resolved_domain)
+        if (
+            include_authorization
+            and resolved_domain in {"interactive", "marketdata"}
+            and endpoint_key_or_path not in {"interactive_logout", "marketdata_logout"}
+            and used_token
+            and is_xts_token_expired(token=used_token, issued_at_utc=used_issued_at)
+        ):
+            raise ContractError(
+                f"[IIFL] XTS {resolved_domain} session token is expired; "
+                "re-authenticate via login_interactive() / login_market_data()"
+            )
         headers = self._build_headers(
             api_domain=resolved_domain,
             include_authorization=include_authorization,
@@ -677,10 +705,13 @@ class IiflRequestData(Feed, RestFeedMixin):
         )
 
     def _get_async_refresh_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
         with self._session_lock:
-            if self._async_refresh_lock is None:
-                self._async_refresh_lock = asyncio.Lock()
-            return self._async_refresh_lock
+            lock = self._async_refresh_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._async_refresh_locks[loop] = lock
+            return lock
 
     async def _async_login_domain(
         self,
@@ -689,13 +720,14 @@ class IiflRequestData(Feed, RestFeedMixin):
         with self._session_lock:
             payload = build_xts_login_payload(self._credential_binding, api_domain=api_domain)
         endpoint_key = "marketdata_login" if api_domain == "marketdata" else "interactive_login"
-        resp = await self.async_request(
-            endpoint_key,
-            body=payload,
-            operation_kind="write",
-            include_authorization=False,
-            allow_auth_refresh=False,
-        )
+        with self._suspend_wire_tracker():
+            resp = await self.async_request(
+                endpoint_key,
+                body=payload,
+                operation_kind="write",
+                include_authorization=False,
+                allow_auth_refresh=False,
+            )
         raw = resp.get_input_data()
         if not is_iifl_payload_success(raw, operation_kind="read"):
             return False
@@ -784,7 +816,7 @@ class IiflRequestData(Feed, RestFeedMixin):
         if (
             include_authorization
             and allow_auth_refresh
-            and operation_kind == "read"
+            and operation_kind in {"read", "write"}
             and self._auto_refresh_token
             and resolved_domain in {"interactive", "marketdata"}
         ):
@@ -803,6 +835,18 @@ class IiflRequestData(Feed, RestFeedMixin):
 
         with self._session_lock:
             used_token = resolve_domain_token(self._credential_binding, api_domain=resolved_domain)
+            used_issued_at = self._issued_at_for_domain_locked(resolved_domain)
+        if (
+            include_authorization
+            and resolved_domain in {"interactive", "marketdata"}
+            and endpoint_key_or_path not in {"interactive_logout", "marketdata_logout"}
+            and used_token
+            and is_xts_token_expired(token=used_token, issued_at_utc=used_issued_at)
+        ):
+            raise ContractError(
+                f"[IIFL] XTS {resolved_domain} session token is expired; "
+                "re-authenticate via login_interactive() / login_market_data()"
+            )
         headers = self._build_headers(
             api_domain=resolved_domain,
             include_authorization=include_authorization,
@@ -974,7 +1018,9 @@ class IiflRequestData(Feed, RestFeedMixin):
                             binding=self._credential_binding,
                             transport=self._async_transport,
                         )
-                        self._retired_async_engines.append(old_async)
+                        old_client = getattr(old_async, "_client", None)
+                        if old_client is not None and not getattr(old_client, "is_closed", True):
+                            self._retired_async_engines.append(old_async)
         return resp
 
     def login_interactive(

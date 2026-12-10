@@ -491,3 +491,121 @@ def test_ocr03_pre_strip_control_chars_ip_endpoint_guards_and_raw_decode_errors(
     assert classified.is_auth_error is True
 
 
+def test_ocr04_cross_loop_async_refresh_prewire_write_refresh_expired_cutoff_and_retired() -> None:
+    from datetime import UTC, datetime, timedelta
+    from urllib.parse import urlunparse
+
+    from bt_api_iifl.feeds.stock import IiflRequestDataStock
+    from tests.conftest import DEMO_INTERACTIVE_JWT, load_golden_json
+
+    int_login = load_golden_json("interactive_login.json")
+    place_ack = load_golden_json("place_order_ack.json")
+    balance_doc = load_golden_json("balance.json")
+    stale_issued = datetime.now(UTC) - timedelta(days=2)
+    alt_host_url = urlunparse(("https", "datablaze.iifl.com", "/interactive", "", "", ""))
+
+    async_calls: list[tuple[str, str, str]] = []
+
+    async def _async_handler(req: httpx.Request) -> httpx.Response:
+        async_calls.append((req.method, req.url.path, req.headers.get("Authorization", "")))
+        if req.url.path == "/interactive/user/session":
+            return httpx.Response(200, json=int_login)
+        if req.url.path == "/interactive/user/balance":
+            return httpx.Response(200, json=balance_doc)
+        if req.url.path == "/interactive/orders" and req.method == "POST":
+            return httpx.Response(200, json=place_ack)
+        return httpx.Response(404, json={"type": "error", "code": "e-request-0001"})
+
+    def _sync_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/hostlookup":
+            return httpx.Response(
+                200,
+                json={
+                    "type": "success",
+                    "result": {
+                        "connectionString": alt_host_url,
+                        "uniqueKey": "K2",
+                    },
+                },
+            )
+        if req.url.path == "/interactive/user/session":
+            return httpx.Response(200, json=int_login)
+        if req.url.path == "/interactive/orders" and req.method == "POST":
+            return httpx.Response(200, json=place_ack)
+        return httpx.Response(404, json={"type": "error", "code": "e-request-0001"})
+
+    # 1. Cross-event-loop sequential asyncio.run() refreshes + pre-wire write refresh
+    feed = IiflRequestDataStock(
+        environment="live",
+        api_key="demo_int_key",
+        api_secret="demo_int_secret",
+        access_token=DEMO_INTERACTIVE_JWT,
+        access_token_issued_at_utc=stale_issued,
+        client_code="IIFL0001",
+        transport=httpx.MockTransport(_sync_handler),
+        async_transport=httpx.MockTransport(_async_handler),
+    )
+    try:
+        ord_resp = asyncio.run(
+            feed.async_make_order("NSECM:RELIANCE-EQ", 10, 1280.0, "buy-limit")
+        )
+        assert ord_resp.get_data()[0].get_order_id() == str(place_ack["result"]["AppOrderID"])
+        assert async_calls[0][1] == "/interactive/user/session"
+        assert async_calls[1][1] == "/interactive/orders"
+        assert async_calls[1][2] == int_login["result"]["token"]
+
+        feed._interactive_token_issued_at_utc = stale_issued
+        bal_resp = asyncio.run(feed.async_get_balance())
+        assert len(bal_resp.get_data()) == 1
+
+        # 2. discover_host() does not accumulate uninitialized _retired_async_engines
+        fresh_sync_feed = IiflRequestDataStock(
+            environment="live",
+            api_key="demo_int_key",
+            api_secret="demo_int_secret",
+            access_token=DEMO_INTERACTIVE_JWT,
+            hostlookup_password="2021HostLookUpAccess",
+            transport=httpx.MockTransport(_sync_handler),
+            async_transport=httpx.MockTransport(_async_handler),
+        )
+        try:
+            fresh_sync_feed.discover_host()
+            assert len(fresh_sync_feed._retired_async_engines) == 0
+        finally:
+            asyncio.run(fresh_sync_feed.aclose())
+    finally:
+        asyncio.run(feed.aclose())
+
+    # 3. Locally expired token without refresh credentials fails closed BEFORE entering the wire
+    sent_wire: list[str] = []
+
+    def _never_hit(req: httpx.Request) -> httpx.Response:
+        sent_wire.append(req.url.path)
+        return httpx.Response(200, json=place_ack)
+
+    no_refresh_feed = IiflRequestDataStock(
+        environment="live",
+        access_token=DEMO_INTERACTIVE_JWT,
+        access_token_issued_at_utc=stale_issued,
+        auto_refresh_token=False,
+        transport=httpx.MockTransport(_never_hit),
+    )
+    try:
+        with (
+            no_refresh_feed.track_wire_entry() as tracker,
+            pytest.raises(ContractError, match="expired"),
+        ):
+            no_refresh_feed.place_order(
+                symbol="NSECM:RELIANCE-EQ",
+                side="BUY",
+                qty=10,
+                order_type="LIMIT",
+                limit_price="1280.00",
+            )
+        assert tracker.entered is False
+        assert sent_wire == []
+    finally:
+        asyncio.run(no_refresh_feed.aclose())
+
+
+
