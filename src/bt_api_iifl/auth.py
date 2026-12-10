@@ -400,21 +400,32 @@ def build_thirdparty_login_url(
     if not clean_key or not clean_ret:
         raise ContractError("[IIFL] thirdparty login URL requires non-empty appKey and returnURL")
     parsed_ret = urlparse(clean_ret)
-    if parsed_ret.scheme not in {"https", "http"} or not parsed_ret.netloc:
-        raise ContractError(f"[IIFL] Invalid thirdparty returnURL: {return_url!r}")
+    scheme = (parsed_ret.scheme or "").lower()
+    host = (parsed_ret.hostname or "").lower()
+    if scheme not in {"https", "http"} or not parsed_ret.netloc or not host:
+        raise ContractError("[IIFL] Invalid thirdparty returnURL scheme or host")
+    if parsed_ret.username is not None or parsed_ret.password is not None or parsed_ret.fragment:
+        raise ContractError(
+            "[IIFL] thirdparty returnURL must not contain credentials or fragments"
+        )
+    if scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ContractError("[IIFL] Remote thirdparty returnURL must use HTTPS")
     query = urlencode({"appKey": clean_key, "returnURL": clean_ret})
     return f"{root_base_url.rstrip('/')}/interactive/thirdparty?{query}"
 
 
 def extract_access_token_from_redirect(redirect_url: str) -> str:
-    """Extract `accessToken` / `token` query parameter from IIFL thirdparty callback URL."""
+    """Extract `accessToken` / `token` parameter from IIFL thirdparty callback query or fragment."""
     cleaned = validate_no_control_chars(str(redirect_url or "").strip(), field_name="redirect_url")
     if not cleaned:
         raise ContractError("[IIFL] redirect_url must not be empty")
     parsed = urlparse(cleaned)
-    params = parse_qs(parsed.query)
-    for key in ("accessToken", "access_token", "token"):
-        vals = params.get(key)
-        if vals and vals[0].strip():
-            return normalize_raw_xts_token(vals[0])
+    for raw_part in (parsed.query, parsed.fragment):
+        if not raw_part:
+            continue
+        params = parse_qs(raw_part)
+        for key in ("accessToken", "access_token", "token"):
+            vals = params.get(key)
+            if vals and vals[0].strip():
+                return normalize_raw_xts_token(vals[0])
     raise ContractError("[IIFL] No accessToken parameter found in redirect callback URL")

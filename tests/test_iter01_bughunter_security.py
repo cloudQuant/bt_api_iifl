@@ -21,16 +21,18 @@ from bt_api_base.contracts.models import (
 )
 from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
 
+from bt_api_iifl.auth import build_thirdparty_login_url, extract_access_token_from_redirect
 from bt_api_iifl.environment import (
     LIVE_ROOT_HOST,
     PAPER_MOCK_ROOT_URL,
     validate_environment_url,
     validate_hostlookup_connection_string,
 )
+from bt_api_iifl.errors import IiflErrorTranslator, redact_iifl_sensitive_data
 from bt_api_iifl.feeds.stock import IiflRequestDataStock
 from bt_api_iifl.live_route_driver import IiflLiveRouteDriver, create_iifl_live_route_driver
 from bt_api_iifl.manifest import build_manifest
-from tests.conftest import DEMO_INTERACTIVE_JWT
+from tests.conftest import DEMO_INTERACTIVE_JWT, load_golden_json
 
 
 @dataclass
@@ -242,3 +244,75 @@ def test_bhs02_url_authority_guards_and_hostlookup_sync_async_engine_parity() ->
         )
     finally:
         asyncio.run(feed.aclose())
+
+
+def test_bhs03_oauth_tls_recursive_redaction_and_async_reactive_relogin() -> None:
+    # 1. Remote non-loopback OAuth returnURL must reject plain HTTP; loopback HTTP allowed
+    remote_plain = urlunparse(("http", "app.client.example", "/cb", "", "", ""))
+    with pytest.raises(ContractError):
+        build_thirdparty_login_url("APPKEY1", remote_plain)
+    loopback_plain = urlunparse(("http", "localhost:9000", "/cb", "", "", ""))
+    assert "appKey=APPKEY1" in build_thirdparty_login_url("APPKEY1", loopback_plain)
+
+    # Fragment #accessToken=... extraction
+    frag_cb = urlunparse(
+        ("https", "app.client.example", "/cb", "", "", f"accessToken={DEMO_INTERACTIVE_JWT}")
+    )
+    assert extract_access_token_from_redirect(frag_cb) == DEMO_INTERACTIVE_JWT
+
+    # 2. Recursive UnifiedError context & camelCase accessToken redaction
+    raw_err = {
+        "type": "error",
+        "code": "e-session-0001",
+        "description": f"Invalid token accessToken={DEMO_INTERACTIVE_JWT}",
+        "token": DEMO_INTERACTIVE_JWT,
+        "nested": {"secretKey": "sensitive_xts_val_01"},
+    }
+    translated = IiflErrorTranslator.translate(raw_err, "IIFL")
+    assert translated is not None
+    assert DEMO_INTERACTIVE_JWT not in translated.message
+    assert DEMO_INTERACTIVE_JWT not in str(translated.context["raw_response"])
+    assert "sensitive_xts_val_01" not in str(translated.context["raw_response"])
+    assert translated.context["raw_response"]["nested"]["secretKey"] in {"***", "***REDACTED***"}
+    scrubbed_q = redact_iifl_sensitive_data("cb?accessToken=tok_alpha_99&x=1")
+    assert "tok_alpha_99" not in scrubbed_q
+    assert "accessToken=***REDACTED***" in scrubbed_q
+
+    # 3. Async single-flight reactive re-login on expired session
+    err_fixtures = load_golden_json("errors.json")
+    int_login = load_golden_json("interactive_login.json")
+    balance = load_golden_json("balance.json")
+    login_calls = 0
+    bal_calls = 0
+
+    async def _async_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal login_calls, bal_calls
+        if req.url.path == "/interactive/user/balance":
+            bal_calls += 1
+            if req.headers.get("Authorization") != int_login["result"]["token"]:
+                return httpx.Response(200, json=err_fixtures["session_expired"])
+            return httpx.Response(200, json=balance)
+        if req.url.path == "/interactive/user/session" and req.method == "POST":
+            login_calls += 1
+            return httpx.Response(200, json=int_login)
+        return httpx.Response(404, json={"type": "error", "code": "e-request-0001"})
+
+    async def _run_async_refresh() -> None:
+        feed = IiflRequestDataStock(
+            environment="live",
+            api_key="demo_int_key",
+            api_secret="demo_int_secret",
+            access_token="expired_raw_token_val",
+            client_code="IIFL0001",
+            async_transport=httpx.MockTransport(_async_handler),
+        )
+        try:
+            r1, r2 = await asyncio.gather(feed.async_get_balance(), feed.async_get_balance())
+            assert len(r1.get_data()) == 1
+            assert len(r2.get_data()) == 1
+            assert login_calls == 1
+            assert feed.session_generation == 2
+        finally:
+            await feed.aclose()
+
+    asyncio.run(_run_async_refresh())

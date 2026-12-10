@@ -43,14 +43,37 @@ __all__ = [
     "is_iifl_ambiguous_write_payload",
     "is_iifl_auth_error_payload",
     "is_iifl_payload_success",
+    "redact_iifl_mapping",
     "redact_iifl_sensitive_data",
 ]
 
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)(authorization|access_token|market_access_token|secretkey|secret_key|api_secret|"
-    r"accesspassword|token)([\"'\s:=]+)([^\s\"',}&]+)"
+    r"(?i)\b(authorization|market_access_token|interactive_token|market_token|accesstoken|"
+    r"access_token|market_api_secret|interactive_secret_key|secret_key|secretkey|api_secret|"
+    r"hostlookup_password|access_password|accesspassword|token)"
+    r"([\"']?\s*[:=]\s*[\"']?|\s+)"
+    r"([^\s\"',}&;]+)"
 )
 _RAW_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b")
+_SENSITIVE_DICT_KEYS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "token",
+        "accesstoken",
+        "access_token",
+        "interactive_token",
+        "market_token",
+        "market_access_token",
+        "secretkey",
+        "secret_key",
+        "api_secret",
+        "interactive_secret_key",
+        "market_api_secret",
+        "accesspassword",
+        "access_password",
+        "hostlookup_password",
+    }
+)
 
 AMBIGUOUS_IIFL_WRITE_CODES: frozenset[str] = frozenset(
     {
@@ -131,11 +154,36 @@ IIFL_ERROR_MAP: dict[str, tuple[UnifiedErrorCode | None, str]] = {
 
 
 def redact_iifl_sensitive_data(text: str, binding: CredentialBinding | None = None) -> str:
-    """Scrub XTS raw JWT tokens, `secretKey`, `accesspassword`, and bound secrets."""
+    """Scrub XTS raw JWT tokens, `secretKey`, `accessToken`, `accesspassword`, and bound secrets."""
     scrubbed = redact_sensitive_text(str(text), binding)
     scrubbed = _RAW_JWT_RE.sub("***REDACTED_JWT***", scrubbed)
     scrubbed = _SENSITIVE_KV_RE.sub(r"\1\2***REDACTED***", scrubbed)
     return scrubbed
+
+
+def redact_iifl_mapping(
+    value: Any,
+    binding: CredentialBinding | None = None,
+    *,
+    _depth: int = 0,
+) -> Any:
+    """Recursively scrub sensitive keys and token strings from structured dicts/lists."""
+    if _depth > 16:
+        return "***TRUNCATED***"
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            k_str = str(k)
+            if k_str.strip().lower() in _SENSITIVE_DICT_KEYS:
+                out[k_str] = "***REDACTED***"
+            else:
+                out[k_str] = redact_iifl_mapping(v, binding, _depth=_depth + 1)
+        return out
+    if isinstance(value, list | tuple):
+        return [redact_iifl_mapping(v, binding, _depth=_depth + 1) for v in value]
+    if isinstance(value, str):
+        return redact_iifl_sensitive_data(value, binding)
+    return value
 
 
 def _unwrap_first_mapping(payload: Any) -> Mapping[str, Any] | None:
@@ -246,8 +294,10 @@ class IiflErrorTranslator(DeclarativeErrorTranslator):
 
         code_orig = str(row.get("code") or row.get("errorCode") or "").strip()
         code_low = code_orig.lower()
-        msg = _extract_message(row)
-        msg_low = msg.lower()
+        raw_msg = _extract_message(row)
+        msg_low = raw_msg.lower()
+        safe_msg = redact_iifl_sensitive_data(raw_msg) if raw_msg else ""
+        safe_ctx = {"raw_response": redact_iifl_mapping(dict(row))}
 
         # Disambiguate RMS / Order / IP / Token descriptions before generic bucket fallback
         if (
@@ -255,23 +305,25 @@ class IiflErrorTranslator(DeclarativeErrorTranslator):
             or "trusted ip" in msg_low
             or code_low in {"e-user-0013", "ec500"}
         ):
+            eff_msg = safe_msg or "Static IP not whitelisted on IIFL Blaze XTS dashboard"
             return UnifiedError(
                 code=UnifiedErrorCode.PERMISSION_DENIED,
                 category=cls._get_category(UnifiedErrorCode.PERMISSION_DENIED),
                 venue=venue,
-                message=msg or "Static IP not whitelisted on IIFL Blaze XTS dashboard",
-                original_error=f"{code_orig or 'e-user-0013'}: {msg}",
-                context={"raw_response": dict(row)},
+                message=eff_msg,
+                original_error=f"{code_orig or 'e-user-0013'}: {eff_msg}",
+                context=safe_ctx,
             )
 
         if "margin" in msg_low or "shortfall" in msg_low or code_low.startswith("e-rms-"):
+            eff_msg = safe_msg or "RMS margin shortfall"
             return UnifiedError(
                 code=UnifiedErrorCode.INSUFFICIENT_MARGIN,
                 category=cls._get_category(UnifiedErrorCode.INSUFFICIENT_MARGIN),
                 venue=venue,
-                message=msg or "RMS margin shortfall",
-                original_error=f"{code_orig or 'e-rms-0001'}: {msg}",
-                context={"raw_response": dict(row)},
+                message=eff_msg,
+                original_error=f"{code_orig or 'e-rms-0001'}: {eff_msg}",
+                context=safe_ctx,
             )
 
         if "insufficient" in msg_low and (
@@ -281,32 +333,34 @@ class IiflErrorTranslator(DeclarativeErrorTranslator):
                 code=UnifiedErrorCode.INSUFFICIENT_BALANCE,
                 category=cls._get_category(UnifiedErrorCode.INSUFFICIENT_BALANCE),
                 venue=venue,
-                message=msg,
-                original_error=f"{code_orig or 'IIFL_ERR'}: {msg}",
-                context={"raw_response": dict(row)},
+                message=safe_msg,
+                original_error=f"{code_orig or 'IIFL_ERR'}: {safe_msg}",
+                context=safe_ctx,
             )
 
         if ("order" in msg_low and "not found" in msg_low) or "invalid apporderid" in msg_low:
+            eff_msg = safe_msg or "AppOrderID not found"
             return UnifiedError(
                 code=UnifiedErrorCode.ORDER_NOT_FOUND,
                 category=cls._get_category(UnifiedErrorCode.ORDER_NOT_FOUND),
                 venue=venue,
-                message=msg or "AppOrderID not found",
-                original_error=f"{code_orig or 'e-order-0002'}: {msg}",
-                context={"raw_response": dict(row)},
+                message=eff_msg,
+                original_error=f"{code_orig or 'e-order-0002'}: {eff_msg}",
+                context=safe_ctx,
             )
 
         if code_low in cls.ERROR_MAP:
             unified_code, default_msg = cls.ERROR_MAP[code_low]
             if unified_code is None:
                 return None
+            eff_msg = safe_msg or default_msg
             return UnifiedError(
                 code=unified_code,
                 category=cls._get_category(unified_code),
                 venue=venue,
-                message=msg or default_msg,
-                original_error=f"{code_orig}: {msg or default_msg}",
-                context={"raw_response": dict(row)},
+                message=eff_msg,
+                original_error=f"{code_orig}: {eff_msg}",
+                context=safe_ctx,
             )
 
         if is_iifl_auth_error_payload(row):
@@ -329,17 +383,18 @@ class IiflErrorTranslator(DeclarativeErrorTranslator):
             http_status = row.get("http_status")
             if isinstance(http_status, int) and http_status in cls.HTTP_STATUS_MAP:
                 inferred, default_http_msg = cls.HTTP_STATUS_MAP[http_status]
-                msg = msg or default_http_msg
+                safe_msg = safe_msg or default_http_msg
             else:
                 inferred = UnifiedErrorCode.API_ERROR
 
+        eff_msg = safe_msg or "IIFL Blaze XTS API error"
         return UnifiedError(
             code=inferred,
             category=cls._get_category(inferred),
             venue=venue,
-            message=msg or "IIFL Blaze XTS API error",
-            original_error=f"{code_orig or 'IIFL_ERR'}: {msg}",
-            context={"raw_response": dict(row)},
+            message=eff_msg,
+            original_error=f"{code_orig or 'IIFL_ERR'}: {eff_msg}",
+            context=safe_ctx,
         )
 
 

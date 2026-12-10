@@ -14,6 +14,7 @@ with `bt_api_base.adapter.transport.HttpEngine` & `AsyncHttpEngine`:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import threading
@@ -68,6 +69,7 @@ from bt_api_iifl.errors import (
     extract_iifl_error_from_exception,
     is_iifl_auth_error_payload,
     is_iifl_payload_success,
+    redact_iifl_sensitive_data,
 )
 from bt_api_iifl.exchange_data import IiflExchangeDataStock
 
@@ -224,6 +226,7 @@ class IiflRequestData(Feed, RestFeedMixin):
                 transport=async_transport,
             )
             self._retired_async_engines: list[AsyncHttpEngine] = []
+            self._async_refresh_lock: asyncio.Lock | None = None
             self._wire_local = threading.local()
             self._is_closed = False
             self._connected = True
@@ -627,7 +630,7 @@ class IiflRequestData(Feed, RestFeedMixin):
                     client_order_id=client_order_id,
                 )
             else:
-                raise
+                raise self._scrub_request_failed_error(exc) from None
 
         if (
             operation_kind == "read"
@@ -640,13 +643,16 @@ class IiflRequestData(Feed, RestFeedMixin):
                 api_domain=resolved_domain,
                 include_authorization=True,
             )
-            raw_resp = self.http_engine.request(
-                spec,
-                params=params,
-                body=None if use_query_only else body,
-                headers=retry_headers,
-                client_order_id=client_order_id,
-            )
+            try:
+                raw_resp = self.http_engine.request(
+                    spec,
+                    params=params,
+                    body=None if use_query_only else body,
+                    headers=retry_headers,
+                    client_order_id=client_order_id,
+                )
+            except RequestFailedError as retry_exc:
+                raise self._scrub_request_failed_error(retry_exc) from None
 
         merged_extra: dict[str, Any] = {
             "exchange_name": self.exchange_name,
@@ -657,6 +663,90 @@ class IiflRequestData(Feed, RestFeedMixin):
             **(dict(extra_data) if extra_data else {}),
         }
         return RequestData(raw_resp, merged_extra, normalize_func=normalize_func)
+
+    def _scrub_request_failed_error(self, exc: RequestFailedError) -> RequestFailedError:
+        with self._session_lock:
+            binding = self._credential_binding
+        safe_msg = redact_iifl_sensitive_data(str(exc), binding)
+        if safe_msg == str(exc):
+            return exc
+        return RequestFailedError(
+            venue=getattr(exc, "venue", "IIFL"),
+            status_code=getattr(exc, "status_code", None),
+            message=safe_msg,
+        )
+
+    def _get_async_refresh_lock(self) -> asyncio.Lock:
+        with self._session_lock:
+            if self._async_refresh_lock is None:
+                self._async_refresh_lock = asyncio.Lock()
+            return self._async_refresh_lock
+
+    async def _async_login_domain(
+        self,
+        api_domain: Literal["interactive", "marketdata"],
+    ) -> bool:
+        with self._session_lock:
+            payload = build_xts_login_payload(self._credential_binding, api_domain=api_domain)
+        endpoint_key = "marketdata_login" if api_domain == "marketdata" else "interactive_login"
+        resp = await self.async_request(
+            endpoint_key,
+            body=payload,
+            operation_kind="write",
+            include_authorization=False,
+            allow_auth_refresh=False,
+        )
+        raw = resp.get_input_data()
+        if not is_iifl_payload_success(raw, operation_kind="read"):
+            return False
+        res = unwrap_xts_result(raw)
+        if not isinstance(res, Mapping):
+            return False
+        tok = str(res.get("token") or "").strip()
+        if not tok:
+            return False
+        uid = str(res.get("userID") or "").strip() or None
+        is_inv = (
+            bool(res["isInvestorClient"])
+            if isinstance(res.get("isInvestorClient"), bool)
+            else None
+        )
+        with self._session_lock:
+            self._update_domain_session_locked(
+                api_domain=api_domain,
+                token=tok,
+                user_id=uid if (api_domain == "interactive" or not self.client_code) else None,
+                is_investor_client=is_inv if api_domain == "interactive" else None,
+                bump_generation=(api_domain == "interactive"),
+            )
+        return self.has_credentials(api_domain=api_domain)
+
+    async def _async_try_reactive_refresh_once(
+        self,
+        prior_token: str,
+        *,
+        api_domain: IiflApiDomain,
+    ) -> bool:
+        if not self._auto_refresh_token or api_domain == "hostlookup":
+            return False
+        target_domain: Literal["interactive", "marketdata"] = (
+            "marketdata" if api_domain == "marketdata" else "interactive"
+        )
+        async with self._get_async_refresh_lock():
+            with self._session_lock:
+                cur_tok = resolve_domain_token(self._credential_binding, api_domain=target_domain)
+            if (
+                cur_tok
+                and cur_tok != prior_token
+                and self.has_credentials(api_domain=target_domain)
+            ):
+                return True
+            if not self.can_refresh_session(api_domain=target_domain):
+                return False
+            try:
+                return await self._async_login_domain(target_domain)
+            except Exception:
+                return False
 
     async def async_request(
         self,
@@ -669,6 +759,7 @@ class IiflRequestData(Feed, RestFeedMixin):
         extra_data: Mapping[str, Any] | None = None,
         operation_kind: OperationKind = "read",
         include_authorization: bool = True,
+        allow_auth_refresh: bool = True,
         client_order_id: str | None = None,
         normalize_func: Callable[[Any, dict[str, Any]], Any] | None = None,
     ) -> RequestData:
@@ -690,6 +781,28 @@ class IiflRequestData(Feed, RestFeedMixin):
             )
             resolved_domain = api_domain or self._params.get_rest_domain(resolved_path)
 
+        if (
+            include_authorization
+            and allow_auth_refresh
+            and operation_kind == "read"
+            and self._auto_refresh_token
+            and resolved_domain in {"interactive", "marketdata"}
+        ):
+            with self._session_lock:
+                cur_tok = resolve_domain_token(self._credential_binding, api_domain=resolved_domain)
+                issued_at = self._issued_at_for_domain_locked(resolved_domain)
+                expired = not cur_tok or is_xts_token_expired(
+                    token=cur_tok,
+                    issued_at_utc=issued_at,
+                )
+            if expired and self.can_refresh_session(api_domain=resolved_domain):
+                await self._async_try_reactive_refresh_once(
+                    cur_tok,
+                    api_domain=resolved_domain,
+                )
+
+        with self._session_lock:
+            used_token = resolve_domain_token(self._credential_binding, api_domain=resolved_domain)
         headers = self._build_headers(
             api_domain=resolved_domain,
             include_authorization=include_authorization,
@@ -703,13 +816,73 @@ class IiflRequestData(Feed, RestFeedMixin):
             signed=False,
         )
         self._mark_wire_entered()
-        raw_resp = await self.async_http_engine.request(
-            spec,
-            params=params,
-            body=None if use_query_only else body,
-            headers=headers,
-            client_order_id=client_order_id,
-        )
+        try:
+            raw_resp = await self.async_http_engine.request(
+                spec,
+                params=params,
+                body=None if use_query_only else body,
+                headers=headers,
+                client_order_id=client_order_id,
+            )
+        except RequestFailedError as exc:
+            if (
+                operation_kind == "read"
+                and include_authorization
+                and allow_auth_refresh
+                and (
+                    getattr(exc, "status_code", None) == 401
+                    or (
+                        (ext_err := extract_iifl_error_from_exception(exc)) is not None
+                        and ext_err.is_auth_error
+                    )
+                )
+                and await self._async_try_reactive_refresh_once(
+                    used_token,
+                    api_domain=resolved_domain,
+                )
+            ):
+                retry_headers = self._build_headers(
+                    api_domain=resolved_domain,
+                    include_authorization=True,
+                )
+                try:
+                    raw_resp = await self.async_http_engine.request(
+                        spec,
+                        params=params,
+                        body=None if use_query_only else body,
+                        headers=retry_headers,
+                        client_order_id=client_order_id,
+                    )
+                except RequestFailedError as retry_exc:
+                    raise self._scrub_request_failed_error(retry_exc) from None
+            else:
+                raise self._scrub_request_failed_error(exc) from None
+
+        if (
+            operation_kind == "read"
+            and include_authorization
+            and allow_auth_refresh
+            and is_iifl_auth_error_payload(raw_resp)
+            and await self._async_try_reactive_refresh_once(
+                used_token,
+                api_domain=resolved_domain,
+            )
+        ):
+            retry_headers = self._build_headers(
+                api_domain=resolved_domain,
+                include_authorization=True,
+            )
+            try:
+                raw_resp = await self.async_http_engine.request(
+                    spec,
+                    params=params,
+                    body=None if use_query_only else body,
+                    headers=retry_headers,
+                    client_order_id=client_order_id,
+                )
+            except RequestFailedError as retry_exc:
+                raise self._scrub_request_failed_error(retry_exc) from None
+
         merged_extra: dict[str, Any] = {
             "exchange_name": self.exchange_name,
             "asset_type": self.asset_type,
