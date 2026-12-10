@@ -13,6 +13,7 @@ from bt_api_base.containers.orderbooks.orderbook import OrderBookData
 from bt_api_iifl.containers._helpers import (
     decode_iifl_json,
     extract_xts_quote_object,
+    first_present,
     parse_epoch_seconds,
     resolve_row_canonical_symbol,
     snapshot_payload,
@@ -42,9 +43,9 @@ def parse_xts_depth_side(
     if isinstance(raw_levels, list | tuple):
         for item in raw_levels:
             if isinstance(item, Mapping):
-                px = to_decimal(item.get("Price", item.get("price")), "0")
-                qty = to_decimal(item.get("Size", item.get("size", item.get("qty"))), "0")
-                ords = int(to_decimal(item.get("TotalOrders", item.get("orders")), "0"))
+                px = to_decimal(first_present(item, "Price", "price"), "0")
+                qty = to_decimal(first_present(item, "Size", "size", "qty"), "0")
+                ords = int(to_decimal(first_present(item, "TotalOrders", "orders"), "0"))
             elif isinstance(item, list | tuple) and len(item) >= 2:
                 px = to_decimal(item[0], "0")
                 qty = to_decimal(item[1], "0")

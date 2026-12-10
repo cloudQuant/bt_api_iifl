@@ -10,7 +10,7 @@ from urllib.parse import urlunparse
 
 import httpx
 import pytest
-from bt_api_base.contracts.errors import ContractError
+from bt_api_base.contracts.errors import ContractError, MalformedPayloadError
 from bt_api_base.contracts.models import (
     AmendOrderRequest,
     CancelOrderRequest,
@@ -23,6 +23,8 @@ from bt_api_base.contracts.models import (
 from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
 
 from bt_api_iifl.auth import build_thirdparty_login_url, extract_access_token_from_redirect
+from bt_api_iifl.containers import IiflBarData, IiflPositionData, IiflSymbolData, IiflTickerData
+from bt_api_iifl.containers._helpers import parse_epoch_seconds
 from bt_api_iifl.direct_write_provider import IiflDirectWriteProvider
 from bt_api_iifl.environment import (
     LIVE_ROOT_HOST,
@@ -448,3 +450,73 @@ def test_bhs04_zero_price_amend_guard_bounded_uniq_lru_and_cancel_validation() -
             lru_feed.disconnect()
     finally:
         feed.disconnect()
+
+
+def test_bhs05_bse_string_zero_holding_fractional_epoch_and_none_fallbacks() -> None:
+    # 1. BSE-only holding with string "0" ExchangeNSEInstrumentId must resolve to BSECM
+    bse_holding_payload = {
+        "type": "success",
+        "result": {
+            "RMSHoldings": {
+                "Holdings": [
+                    {
+                        "ISIN": "INE062A01020",
+                        "ExchangeNSEInstrumentId": "0",
+                        "ExchangeBSEInstrumentId": "500112",
+                        "TradingSymbol": "SBIN",
+                        "HoldingQuantity": 15,
+                        "BuyAvgPrice": None,
+                        "buyAvgPrice": "840.25",
+                    }
+                ]
+            }
+        },
+    }
+    pos = IiflPositionData(bse_holding_payload, "", "STK", True)
+    pos.init_data()
+    assert pos.position_symbol_name == "BSECM:SBIN-A"
+    assert pos.avg_price == pytest.approx(840.25)
+
+    # 2. Fractional epoch string & unparseable string returning None (no fabricated wall-clock)
+    assert parse_epoch_seconds("1733802300.5") == pytest.approx(1733802300.5)
+    assert parse_epoch_seconds("unparseable-timestamp") is None
+
+    # 3. None-key fallback on SymbolData & TickerData
+    sym = IiflSymbolData(
+        {
+            "ExchangeSegment": "NSECM",
+            "ExchangeInstrumentID": 2885,
+            "NameWithSeries": "RELIANCE-EQ",
+            "TickSize": None,
+            "tickSize": "0.01",
+            "LotSize": None,
+            "lotSize": "5",
+        },
+        True,
+    )
+    sym.init_data()
+    assert sym.price_unit == pytest.approx(0.01)
+    assert sym.qty_unit == pytest.approx(5.0)
+
+    tk = IiflTickerData(
+        {
+            "ExchangeSegment": 1,
+            "ExchangeInstrumentID": 2885,
+            "Touchline": {"LastTradedPrice": None},
+            "LastTradedPrice": "1291.25",
+        },
+        "NSECM:RELIANCE-EQ",
+        "STK",
+        True,
+    )
+    assert tk.get_last_price() == pytest.approx(1291.25)
+
+    # 4. Empty dataReponse must fail closed with MalformedPayloadError
+    empty_bar = IiflBarData(
+        {"type": "success", "result": {"dataReponse": ""}},
+        "NSECM:2885",
+        "STK",
+        True,
+    )
+    with pytest.raises(MalformedPayloadError):
+        empty_bar.init_data()

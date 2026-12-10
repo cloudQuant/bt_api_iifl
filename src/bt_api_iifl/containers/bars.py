@@ -17,6 +17,7 @@ from bt_api_base.contracts.errors import MalformedPayloadError
 
 from bt_api_iifl.containers._helpers import (
     decode_iifl_json,
+    first_present,
     opt_decimal_float,
     parse_epoch_seconds,
     snapshot_payload,
@@ -43,13 +44,13 @@ def extract_iifl_candle_row(raw: Any) -> list[Any] | Mapping[str, Any]:
             return parsed_rows[0] if parsed_rows else []
         return list(raw)
     if isinstance(raw, Mapping):
-        if "BarTime" in raw or "open" in raw or "Open" in raw:
+        if first_present(raw, "BarTime", "Open", "open", "Close", "close") is not None:
             return raw
         parsed_rows = parse_xts_ohlc_data_response(raw)
         if parsed_rows:
             return parsed_rows[0]
-        return raw
-    return {}
+        return []
+    return []
 
 
 class IiflBarData(BarData):
@@ -99,18 +100,20 @@ class IiflBarData(BarData):
             self.open_interest = opt_decimal_float(row[6]) if len(row) >= 7 else None
         else:
             ts = parse_epoch_seconds(
-                row.get("BarTime") or row.get("timestamp") or row.get("ExchangeTimeStamp")
+                first_present(row, "BarTime", "timestamp", "ExchangeTimeStamp")
             )
             self.server_time = ts
             self.open_time = ts
             self.close_time = ts
-            self.open_price = opt_decimal_float(row.get("Open", row.get("open")))
-            self.high_price = opt_decimal_float(row.get("High", row.get("high")))
-            self.low_price = opt_decimal_float(row.get("Low", row.get("low")))
-            self.close_price = opt_decimal_float(row.get("Close", row.get("close")))
-            self.volume = opt_decimal_float(row.get("BarVolume", row.get("volume")))
+            self.open_price = opt_decimal_float(first_present(row, "Open", "open"))
+            self.high_price = opt_decimal_float(first_present(row, "High", "high"))
+            self.low_price = opt_decimal_float(first_present(row, "Low", "low"))
+            self.close_price = opt_decimal_float(first_present(row, "Close", "close"))
+            self.volume = opt_decimal_float(first_present(row, "BarVolume", "volume"))
             self.base_asset_volume = self.volume
-            self.open_interest = opt_decimal_float(row.get("OpenInterest", row.get("oi")))
+            self.open_interest = opt_decimal_float(first_present(row, "OpenInterest", "oi"))
+            if self.open_price is None and self.close_price is None:
+                raise MalformedPayloadError("[IIFL] OHLC candle mapping missing Open/Close prices")
 
         self.bar_status = True
         self.all_data = {

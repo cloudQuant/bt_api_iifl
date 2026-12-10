@@ -10,15 +10,17 @@ from typing import Any
 
 from bt_api_base.contracts.errors import ContractError, MalformedPayloadError
 
-from bt_api_iifl.normalization import parse_iifl_timestamp_utc, to_decimal
+from bt_api_iifl.normalization import to_decimal, try_parse_iifl_timestamp_utc
 from bt_api_iifl.symbol_codec import lookup_symbol_by_segment_and_id, parse_iifl_symbol
 
 __all__ = [
     "decode_iifl_json",
     "extract_xts_balance_metrics",
     "extract_xts_quote_object",
+    "first_present",
     "opt_decimal_float",
     "parse_epoch_seconds",
+    "positive_inst_id",
     "resolve_row_canonical_symbol",
     "snapshot_payload",
     "unwrap_xts_result",
@@ -32,6 +34,31 @@ def snapshot_payload(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [snapshot_payload(v) for v in value]
     return value
+
+
+def first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
+    """Return the first non-None, non-blank value among `keys` in `mapping`."""
+    for key in keys:
+        if key not in mapping:
+            continue
+        val = mapping[key]
+        if val is None:
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        return val
+    return None
+
+
+def positive_inst_id(raw: Any) -> int | None:
+    """Return positive integer instrument ID, rejecting `None`, `bool`, `0`, `'0'`, or negatives."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text or not text.isdigit():
+        return None
+    val = int(text)
+    return val if val > 0 else None
 
 
 def decode_iifl_json(raw: Any, *, container_name: str) -> Any:
@@ -84,13 +111,9 @@ def opt_decimal_float(raw: Any) -> float | None:
 
 
 def parse_epoch_seconds(raw_ts: Any) -> float | None:
-    """Parse XTS epoch seconds/ms or IST timestamp string into Unix epoch seconds."""
-    if raw_ts is None or isinstance(raw_ts, bool):
-        return None
-    text = str(raw_ts).strip()
-    if not text or text in {"0", "NA", "null", "None", "01-01-1980 00:00:00"}:
-        return None
-    return parse_iifl_timestamp_utc(raw_ts).timestamp()
+    """Parse XTS epoch seconds/ms/fractional or IST timestamp string into Unix epoch seconds."""
+    parsed = try_parse_iifl_timestamp_utc(raw_ts)
+    return parsed.timestamp() if parsed is not None else None
 
 
 def resolve_row_canonical_symbol(
@@ -99,22 +122,26 @@ def resolve_row_canonical_symbol(
     fallback_symbol: str | None = "",
 ) -> str:
     """Resolve canonical `<SEGMENT>:<SYMBOL>` from an XTS order/trade/position/quote dict."""
-    seg = row.get("ExchangeSegment") or row.get("exchangeSegment")
-    inst_id = (
-        row.get("ExchangeInstrumentID")
-        or row.get("ExchangeInstrumentId")
-        or row.get("exchangeInstrumentID")
-        or row.get("ExchangeNSEInstrumentId")
-        or row.get("ExchangeBSEInstrumentId")
+    seg = first_present(row, "ExchangeSegment", "exchangeSegment")
+    direct_id = (
+        positive_inst_id(row.get("ExchangeInstrumentID"))
+        or positive_inst_id(row.get("ExchangeInstrumentId"))
+        or positive_inst_id(row.get("exchangeInstrumentID"))
     )
-    if seg is None and row.get("ExchangeNSEInstrumentId"):
-        seg = "NSECM"
-    elif seg is None and row.get("ExchangeBSEInstrumentId"):
-        seg = "BSECM"
-    hint = str(row.get("TradingSymbol") or row.get("tradingSymbol") or "").strip() or None
+    nse_id = positive_inst_id(row.get("ExchangeNSEInstrumentId"))
+    bse_id = positive_inst_id(row.get("ExchangeBSEInstrumentId"))
+    inst_id = direct_id or nse_id or bse_id
+
+    if seg is None:
+        if nse_id is not None:
+            seg = "NSECM"
+        elif bse_id is not None:
+            seg = "BSECM"
+    hint_val = first_present(row, "TradingSymbol", "tradingSymbol")
+    hint = str(hint_val).strip() if hint_val is not None else None
 
     if seg is not None and (inst_id is not None or hint is not None):
-        with_id = inst_id if inst_id is not None else ""
+        with_id: int | str = inst_id if inst_id is not None else ""
         try:
             return lookup_symbol_by_segment_and_id(seg, with_id, trading_symbol_hint=hint)
         except ContractError:
@@ -122,7 +149,8 @@ def resolve_row_canonical_symbol(
 
     if hint:
         try:
-            s, b = parse_iifl_symbol(hint if ":" in hint else f"NSECM:{hint}")
+            default_seg = "BSECM" if (bse_id is not None and nse_id is None) else "NSECM"
+            s, b = parse_iifl_symbol(hint if ":" in hint else f"{default_seg}:{hint}")
             return f"{s}:{b}"
         except ContractError:
             pass
@@ -199,25 +227,12 @@ def extract_xts_quote_object(
 
 
 def extract_xts_balance_metrics(raw: Any) -> dict[str, Decimal]:
-    """Extract canonical INR RMS balance & margin metrics from `GET /interactive/user/balance`.
-
-    Official XTS `BalanceList` schema (`https://ttblaze.iifl.com/doc/interactive/`):
-    `result.BalanceList` (or `balanceList`) -> list or dict containing `limitHeader`
-    (e.g. `"ALL|ALL|ALL"`) and `limitObject.RMSSubLimits` (`rmsSubLimits`):
-    - `cashAvailable`: clear cash balance in INR
-    - `collateral`: pledged holdings margin collateral
-    - `marginUtilized`: blocked margin for open orders & positions
-    - `netMarginAvailable`: free margin available to trade
-    - `unrealizedMTM` / `mtm`: unrealized mark-to-market P&L
-    - `realizedMTM`: realized P&L
-    """
+    """Extract canonical INR RMS balance & margin metrics from `GET /interactive/user/balance`."""
     res = unwrap_xts_result(raw)
     rms_list: list[Mapping[str, Any]] = []
 
     if isinstance(res, Mapping):
-        bl = (
-            res.get("BalanceList") if res.get("BalanceList") is not None else res.get("balanceList")
-        )
+        bl = first_present(res, "BalanceList", "balanceList")
         if isinstance(bl, Mapping):
             rms_list.append(bl)
         elif isinstance(bl, list | tuple):
@@ -225,7 +240,6 @@ def extract_xts_balance_metrics(raw: Any) -> dict[str, Decimal]:
         elif "RMSSubLimits" in res or "rmsSubLimits" in res or "limitObject" in res:
             rms_list.append(res)
         elif "ClientId" in res or "ClientName" in res:
-            # Profile payload rather than balance payload
             return {
                 "total_margin": Decimal("0"),
                 "available_margin": Decimal("0"),
@@ -237,19 +251,19 @@ def extract_xts_balance_metrics(raw: Any) -> dict[str, Decimal]:
             }
         else:
             avail = to_decimal(
-                res.get("netMarginAvailable", res.get("available_margin", res.get("cash", "0"))),
+                first_present(res, "netMarginAvailable", "available_margin", "cash"),
                 "0",
             )
             used = max(
                 Decimal("0"),
-                to_decimal(res.get("marginUtilized", res.get("used_margin", "0")), "0"),
+                to_decimal(first_present(res, "marginUtilized", "used_margin"), "0"),
             )
-            cash = to_decimal(res.get("cashAvailable", res.get("cash", str(avail))), str(avail))
-            collat = to_decimal(res.get("collateral", "0"), "0")
-            unrl = to_decimal(res.get("unrealizedMTM", res.get("unrealized_pnl", "0")), "0")
-            rlz = to_decimal(res.get("realizedMTM", res.get("realized_pnl", "0")), "0")
+            cash = to_decimal(first_present(res, "cashAvailable", "cash"), str(avail))
+            collat = to_decimal(first_present(res, "collateral"), "0")
+            unrl = to_decimal(first_present(res, "unrealizedMTM", "unrealized_pnl"), "0")
+            rlz = to_decimal(first_present(res, "realizedMTM", "realized_pnl"), "0")
             tot = to_decimal(
-                res.get("total_margin", res.get("value")),
+                first_present(res, "total_margin", "value"),
                 str(avail + used),
             )
             return {
@@ -289,31 +303,32 @@ def extract_xts_balance_metrics(raw: Any) -> dict[str, Decimal]:
     margin_util_obj: Mapping[str, Any] = raw_mu if isinstance(raw_mu, Mapping) else {}
 
     cash_avail = to_decimal(
-        rms_sub.get("cashAvailable", margin_avail_obj.get("CashMarginAvailable", "0")),
+        first_present(rms_sub, "cashAvailable")
+        if first_present(rms_sub, "cashAvailable") is not None
+        else first_present(margin_avail_obj, "CashMarginAvailable"),
         "0",
     )
     collateral = to_decimal(
-        rms_sub.get("collateral", margin_avail_obj.get("Collateral", "0")),
+        first_present(rms_sub, "collateral")
+        if first_present(rms_sub, "collateral") is not None
+        else first_present(margin_avail_obj, "Collateral"),
         "0",
     )
     used_raw = rms_sub.get("marginUtilized")
     if isinstance(used_raw, Mapping) or used_raw is None:
-        used_dec = to_decimal(margin_util_obj.get("MarginUsed", "0"), "0")
+        used_dec = to_decimal(first_present(margin_util_obj, "MarginUsed"), "0")
     else:
         used_dec = to_decimal(used_raw, "0")
     used_margin = max(Decimal("0"), used_dec)
 
-    net_avail_raw = rms_sub.get("netMarginAvailable")
+    net_avail_raw = first_present(rms_sub, "netMarginAvailable")
     if net_avail_raw is not None:
         avail_margin = to_decimal(net_avail_raw, "0")
     else:
         avail_margin = max(Decimal("0"), cash_avail + collateral - used_margin)
 
-    unrealized = to_decimal(
-        rms_sub.get("unrealizedMTM", rms_sub.get("mtm", "0")),
-        "0",
-    )
-    realized = to_decimal(rms_sub.get("realizedMTM", "0"), "0")
+    unrealized = to_decimal(first_present(rms_sub, "unrealizedMTM", "mtm"), "0")
+    realized = to_decimal(first_present(rms_sub, "realizedMTM"), "0")
     total_margin = avail_margin + used_margin
 
     return {

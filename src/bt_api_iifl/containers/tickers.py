@@ -20,6 +20,7 @@ from bt_api_base.containers.tickers.ticker import TickerData
 from bt_api_iifl.containers._helpers import (
     decode_iifl_json,
     extract_xts_quote_object,
+    first_present,
     opt_decimal_float,
     parse_epoch_seconds,
     resolve_row_canonical_symbol,
@@ -47,27 +48,25 @@ def _extract_touchline_fields(quote_obj: Mapping[str, Any]) -> dict[str, Any]:
     if not ask_info and isinstance(asks, list | tuple) and asks and isinstance(asks[0], Mapping):
         ask_info = asks[0]
 
-    ltq = (
-        tl_map.get("LastTradedQuantity")
-        if tl_map.get("LastTradedQuantity") is not None
-        else tl_map.get("LastTradedQunatity")
-    )
+    ltq = first_present(tl_map, "LastTradedQuantity", "LastTradedQunatity")
+    last_px = first_present(tl_map, "LastTradedPrice", "lastTradedPrice")
+    if last_px is None:
+        last_px = first_present(quote_obj, "LastTradedPrice", "lastTradedPrice")
     return {
-        "last_price": tl_map.get("LastTradedPrice", quote_obj.get("LastTradedPrice")),
+        "last_price": last_px,
         "last_volume": ltq,
-        "bid_price": bid_info.get("Price"),
-        "bid_size": bid_info.get("Size"),
-        "ask_price": ask_info.get("Price"),
-        "ask_size": ask_info.get("Size"),
-        "open": tl_map.get("Open"),
-        "high": tl_map.get("High"),
-        "low": tl_map.get("Low"),
-        "close": tl_map.get("Close"),
-        "volume": tl_map.get("TotalTradedQuantity"),
+        "bid_price": first_present(bid_info, "Price", "price"),
+        "bid_size": first_present(bid_info, "Size", "size"),
+        "ask_price": first_present(ask_info, "Price", "price"),
+        "ask_size": first_present(ask_info, "Size", "size"),
+        "open": first_present(tl_map, "Open", "open"),
+        "high": first_present(tl_map, "High", "high"),
+        "low": first_present(tl_map, "Low", "low"),
+        "close": first_present(tl_map, "Close", "close"),
+        "volume": first_present(tl_map, "TotalTradedQuantity", "totalTradedQuantity"),
         "timestamp": (
-            tl_map.get("LastUpdateTime")
-            or tl_map.get("LastTradedTime")
-            or quote_obj.get("ExchangeTimeStamp")
+            first_present(tl_map, "LastUpdateTime", "LastTradedTime")
+            or first_present(quote_obj, "ExchangeTimeStamp")
         ),
     }
 

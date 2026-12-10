@@ -116,8 +116,11 @@ __all__ = [
     "parse_xts_ohlc_data_response",
     "resolve_iifl_order_qty",
     "to_decimal",
+    "try_parse_iifl_timestamp_utc",
     "validate_iifl_quantity_unit",
 ]
+
+_NUMERIC_EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
 
 
 def build_iifl_normalization_spec() -> VenueNormalizationSpec:
@@ -159,29 +162,31 @@ def to_decimal(raw: Any, default: str | None = "0") -> Decimal:
     return dec
 
 
-def parse_iifl_timestamp_utc(raw_ts: Any) -> datetime:
-    """Parse XTS Unix epoch seconds/ms or IST datetime strings (`14-05-2021 11:17:29`) into UTC."""
+def try_parse_iifl_timestamp_utc(raw_ts: Any) -> datetime | None:
+    """Strictly parse XTS epoch (int/float/fractional str) or IST datetime into UTC, or None."""
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
     if isinstance(raw_ts, datetime):
         if raw_ts.tzinfo is None:
             return raw_ts.replace(tzinfo=_IST).astimezone(UTC)
         return raw_ts.astimezone(UTC)
 
-    if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool):
+    if isinstance(raw_ts, int | float):
         val = float(raw_ts)
-        if val <= 0:
-            return datetime.now(UTC)
+        if val <= 0 or val != val or val == float("inf"):
+            return None
         if val > 10_000_000_000:
             val /= 1000.0
         return datetime.fromtimestamp(val, tz=UTC)
 
-    text = str(raw_ts or "").strip()
+    text = str(raw_ts).strip()
     if not text or text in {"0", "NA", "null", "None", "01-01-1980 00:00:00"}:
-        return datetime.now(UTC)
+        return None
 
-    if text.isdigit():
+    if _NUMERIC_EPOCH_RE.match(text):
         val = float(text)
-        if val <= 0:
-            return datetime.now(UTC)
+        if val <= 0 or val != val or val == float("inf"):
+            return None
         if val > 10_000_000_000:
             val /= 1000.0
         return datetime.fromtimestamp(val, tz=UTC)
@@ -199,7 +204,13 @@ def parse_iifl_timestamp_utc(raw_ts: Any) -> datetime:
             return iso_dt.replace(tzinfo=_IST).astimezone(UTC)
         return iso_dt.astimezone(UTC)
     except ValueError:
-        return datetime.now(UTC)
+        return None
+
+
+def parse_iifl_timestamp_utc(raw_ts: Any) -> datetime:
+    """Parse XTS Unix epoch seconds/ms or IST datetime strings (`14-05-2021 11:17:29`) into UTC."""
+    parsed = try_parse_iifl_timestamp_utc(raw_ts)
+    return parsed if parsed is not None else datetime.now(UTC)
 
 
 def normalize_iifl_compression(timeframe: str | int) -> str:

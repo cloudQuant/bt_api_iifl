@@ -12,6 +12,7 @@ from bt_api_base.containers.positions.position import PositionData
 
 from bt_api_iifl.containers._helpers import (
     decode_iifl_json,
+    first_present,
     opt_decimal_float,
     resolve_row_canonical_symbol,
     snapshot_payload,
@@ -96,16 +97,20 @@ class IiflPositionData(PositionData):
             qty_dec = to_decimal(row.get("HoldingQuantity"), "0")
             self.position_volume = float(abs(qty_dec))
             self.position_side = "LONG" if qty_dec > Decimal("0") else "NET"
-            self.avg_price = opt_decimal_float(row.get("BuyAvgPrice"))
-            self.mark_price = opt_decimal_float(row.get("LastTradedPrice"))
-            self.position_unrealized_pnl = opt_decimal_float(row.get("UnrealizedMTM"))
+            self.avg_price = opt_decimal_float(first_present(row, "BuyAvgPrice", "buyAvgPrice"))
+            self.mark_price = opt_decimal_float(
+                first_present(row, "LastTradedPrice", "LTP", "ltp")
+            )
+            self.position_unrealized_pnl = opt_decimal_float(
+                first_present(row, "UnrealizedMTM", "MTM")
+            )
             self.margin_type = "CNC"
             self.position_id = str(row.get("ISIN") or f"{self.position_symbol_name}:HLD")
             self.has_been_init_data = True
             return self
 
         # Case 2: DayWise / NetWise Position (`GET /interactive/portfolio/positions`)
-        qty_raw = row.get("Quantity")
+        qty_raw = first_present(row, "Quantity", "quantity")
         if qty_raw is not None:
             net_qty = to_decimal(qty_raw, "0")
         else:
@@ -115,19 +120,21 @@ class IiflPositionData(PositionData):
 
         if net_qty > Decimal("0"):
             self.position_side = "LONG"
-            avg_cand = (
-                row.get("BuyAveragePrice")
-                or row.get("NetAveragePrice")
-                or row.get("BEP")
-                or row.get("AveragePrice")
+            avg_cand = first_present(
+                row,
+                "BuyAveragePrice",
+                "NetAveragePrice",
+                "BEP",
+                "AveragePrice",
             )
         elif net_qty < Decimal("0"):
             self.position_side = "SHORT"
-            avg_cand = (
-                row.get("SellAveragePrice")
-                or row.get("NetAveragePrice")
-                or row.get("BEP")
-                or row.get("AveragePrice")
+            avg_cand = first_present(
+                row,
+                "SellAveragePrice",
+                "NetAveragePrice",
+                "BEP",
+                "AveragePrice",
             )
         else:
             self.position_side = "NET"
@@ -135,12 +142,14 @@ class IiflPositionData(PositionData):
 
         self.position_volume = float(abs(net_qty))
         self.avg_price = opt_decimal_float(avg_cand)
-        self.mark_price = opt_decimal_float(row.get("LastTradedPrice", row.get("LTP")))
-        self.margin_type = str(row.get("ProductType") or "").strip().upper() or None
-        self.position_unrealized_pnl = opt_decimal_float(
-            row.get("UnrealizedMTM") if row.get("UnrealizedMTM") is not None else row.get("MTM")
+        self.mark_price = opt_decimal_float(first_present(row, "LastTradedPrice", "LTP"))
+        self.margin_type = (
+            str(first_present(row, "ProductType", "productType") or "").strip().upper() or None
         )
-        self.position_realized_pnl = opt_decimal_float(row.get("RealizedMTM"))
+        self.position_unrealized_pnl = opt_decimal_float(
+            first_present(row, "UnrealizedMTM", "MTM")
+        )
+        self.position_realized_pnl = opt_decimal_float(first_present(row, "RealizedMTM"))
         self.position_id = f"{self.position_symbol_name}-{self.margin_type or 'NRML'}"
         self.has_been_init_data = True
         return self
