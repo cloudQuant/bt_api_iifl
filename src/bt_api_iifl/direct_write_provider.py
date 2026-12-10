@@ -365,6 +365,7 @@ class IiflDirectWriteProvider:
         self._order_id_by_coid: OrderedDict[str, str] = OrderedDict()
         self._order_id_by_acct_coid: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._order_id_by_uniq: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._uniq_by_order_id: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._coid_by_order_id: OrderedDict[str, str] = OrderedDict()
         self._strategy_by_order_id: OrderedDict[str, str | None] = OrderedDict()
         self._last_order_by_id: OrderedDict[str, OrderSnapshot] = OrderedDict()
@@ -475,8 +476,17 @@ class IiflDirectWriteProvider:
             self._order_id_by_acct_coid.move_to_end(acct_key)
             if uniq_str:
                 uniq_key = (snap.account_id, uniq_str)
+                prev_uniq_key = self._uniq_by_order_id.get(oid_str)
+                if (
+                    prev_uniq_key is not None
+                    and prev_uniq_key != uniq_key
+                    and self._order_id_by_uniq.get(prev_uniq_key) == oid_str
+                ):
+                    self._order_id_by_uniq.pop(prev_uniq_key, None)
                 self._order_id_by_uniq[uniq_key] = oid_str
                 self._order_id_by_uniq.move_to_end(uniq_key)
+                self._uniq_by_order_id[oid_str] = uniq_key
+                self._uniq_by_order_id.move_to_end(oid_str)
             self._coid_by_order_id[oid_str] = coid_str
             self._coid_by_order_id.move_to_end(oid_str)
             self._last_order_by_id[oid_str] = snap
@@ -502,6 +512,12 @@ class IiflDirectWriteProvider:
                     evicted_oid, evicted_coid = self._coid_by_order_id.popitem(last=False)
                 evicted_snap = self._last_order_by_id.pop(evicted_oid, None)
                 self._strategy_by_order_id.pop(evicted_oid, None)
+                ev_uniq_key = self._uniq_by_order_id.pop(evicted_oid, None)
+                if (
+                    ev_uniq_key is not None
+                    and self._order_id_by_uniq.get(ev_uniq_key) == evicted_oid
+                ):
+                    self._order_id_by_uniq.pop(ev_uniq_key, None)
                 if self._order_id_by_coid.get(evicted_coid) == evicted_oid:
                     self._order_id_by_coid.pop(evicted_coid, None)
                 if evicted_snap is not None:
@@ -785,7 +801,12 @@ class IiflDirectWriteProvider:
             lim_px = Decimal("0")
         elif request.order_type == OrderType.STOP_LIMIT:
             xts_otype = "STOPLIMIT"
-            if stop_px is None or stop_px <= Decimal("0") or request.price is None:
+            if (
+                stop_px is None
+                or stop_px <= Decimal("0")
+                or request.price is None
+                or request.price <= Decimal("0")
+            ):
                 return self._reject(
                     grant,
                     native_id,
@@ -799,11 +820,28 @@ class IiflDirectWriteProvider:
             stop_px = Decimal("0")
         else:
             xts_otype = "LIMIT"
-            lim_px = request.price if request.price is not None else Decimal("0")
+            if request.price is None or request.price <= Decimal("0"):
+                return self._reject(
+                    grant,
+                    native_id,
+                    "e-request-0001",
+                    "LIMIT order requires price > 0",
+                )
+            lim_px = request.price
             stop_px = Decimal("0")
 
         tif = "IOC" if request.time_in_force == TimeInForce.IOC else "DAY"
+        raw_disc = ext.get("disclosed_qty", ext.get("disclosedQuantity", 0))
         explicit_inst_id = ext.get("exchange_instrument_id", ext.get("exchangeInstrumentID"))
+        try:
+            if isinstance(raw_disc, bool):
+                raise ValueError("disclosed_qty must not be a boolean")
+            disc_int = int(raw_disc)
+            if isinstance(explicit_inst_id, bool):
+                raise ValueError("exchange_instrument_id must not be a boolean")
+            inst_int = int(explicit_inst_id) if explicit_inst_id is not None else None
+        except (TypeError, ValueError) as ext_exc:
+            return self._reject(grant, native_id, "e-request-0001", ext_exc)
 
         with self._feed.track_wire_entry() as wire_state:
             try:
@@ -816,16 +854,14 @@ class IiflDirectWriteProvider:
                     limit_price=lim_px,
                     stop_price=stop_px if stop_px is not None else Decimal("0"),
                     time_in_force=tif,
-                    disclosed_qty=int(ext.get("disclosed_qty", ext.get("disclosedQuantity", 0))),
+                    disclosed_qty=disc_int,
                     order_unique_identifier=uniq_str,
                     api_order_source=(
                         str(ext["api_order_source"])
                         if ext.get("api_order_source") is not None
                         else None
                     ),
-                    exchange_instrument_id=(
-                        int(explicit_inst_id) if explicit_inst_id is not None else None
-                    ),
+                    exchange_instrument_id=inst_int,
                     client_id=str(ext["client_id"]) if ext.get("client_id") is not None else None,
                     client_order_id=coid,
                 )
@@ -1039,9 +1075,35 @@ class IiflDirectWriteProvider:
                 "0",
             )
         )
+        if eff_otype in {OrderType.LIMIT, OrderType.STOP_LIMIT} and (
+            eff_price is None or eff_price <= Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "e-request-0001",
+                f"Amended {eff_otype.value} order requires positive limit price",
+            )
+        if eff_otype in {OrderType.STOP_MARKET, OrderType.STOP_LIMIT} and (
+            new_stop_px <= Decimal("0")
+        ):
+            return self._reject(
+                grant,
+                native_id,
+                "e-request-0001",
+                f"Amended {eff_otype.value} order requires positive stop price",
+            )
         px_err = self._validate_price_against_spec(eff_price, new_stop_px, spec)
         if px_err is not None:
             return self._reject(grant, native_id, px_err[0], px_err[1])
+
+        raw_new_disc = ext.get("new_disclosed_qty", 0)
+        try:
+            if isinstance(raw_new_disc, bool):
+                raise ValueError("new_disclosed_qty must not be a boolean")
+            new_disc_int = int(raw_new_disc)
+        except (TypeError, ValueError) as disc_exc:
+            return self._reject(grant, native_id, "e-request-0001", disc_exc)
 
         coid_out = (
             request.client_order_id
@@ -1063,7 +1125,7 @@ class IiflDirectWriteProvider:
                     modified_stop_price=new_stop_px
                     if eff_otype in {OrderType.STOP_MARKET, OrderType.STOP_LIMIT}
                     else Decimal("0"),
-                    modified_disclosed_quantity=int(ext.get("new_disclosed_qty", 0)),
+                    modified_disclosed_quantity=new_disc_int,
                     modified_time_in_force=tif,
                     order_unique_identifier=uniq_str,
                     symbol=canon_sym,
@@ -1150,18 +1212,28 @@ class IiflDirectWriteProvider:
             client_order_id=request.client_order_id,
             account_id=native_id.account_id,
         )
-        if prior is not None and request.symbol and request.symbol.strip():
+        cancel_canon: str
+        if request.symbol and request.symbol.strip():
             try:
                 cancel_canon = self._codec.to_canonical_symbol(request.symbol)
             except ContractError as exc:
                 return self._reject(grant, native_id, "e-instrument-0001", exc)
-            if cancel_canon != prior.symbol:
+            if prior is not None and cancel_canon != prior.symbol:
                 return self._reject(
                     grant,
                     native_id,
                     "ORDER_SYMBOL_MISMATCH",
                     f"Cancel symbol {cancel_canon!r} != tracked order symbol {prior.symbol!r}",
                 )
+        elif prior is not None:
+            cancel_canon = prior.symbol
+        else:
+            return self._reject(
+                grant,
+                native_id,
+                "e-instrument-0001",
+                "CancelOrderRequest requires valid symbol when order is not tracked locally",
+            )
 
         coid_out = (
             request.client_order_id
@@ -1173,7 +1245,7 @@ class IiflDirectWriteProvider:
         with self._feed.track_wire_entry() as wire_state:
             try:
                 resp = self._feed.cancel_order(
-                    request.symbol,
+                    cancel_canon,
                     target_oid,
                     order_unique_identifier=uniq_opt,
                 )
@@ -1201,7 +1273,7 @@ class IiflDirectWriteProvider:
             or (prior.strategy_id if prior is not None else None)
             or self.lookup_strategy_id(target_oid)
         )
-        sym_fb = prior.symbol if prior is not None else (request.symbol or "NSECM:RELIANCE-EQ")
+        sym_fb = cancel_canon
         snap = project_iifl_order_snapshot(
             payload,
             route=self.route,

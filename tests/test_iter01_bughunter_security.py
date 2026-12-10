@@ -13,6 +13,7 @@ import pytest
 from bt_api_base.contracts.errors import ContractError
 from bt_api_base.contracts.models import (
     AmendOrderRequest,
+    CancelOrderRequest,
     OrderLifecycleStatus,
     OrderRequest,
     OrderSide,
@@ -22,6 +23,7 @@ from bt_api_base.contracts.models import (
 from bt_api_base.contracts.write_safety import WriteAdmissionGrant, WriteStatus
 
 from bt_api_iifl.auth import build_thirdparty_login_url, extract_access_token_from_redirect
+from bt_api_iifl.direct_write_provider import IiflDirectWriteProvider
 from bt_api_iifl.environment import (
     LIVE_ROOT_HOST,
     PAPER_MOCK_ROOT_URL,
@@ -32,7 +34,7 @@ from bt_api_iifl.errors import IiflErrorTranslator, redact_iifl_sensitive_data
 from bt_api_iifl.feeds.stock import IiflRequestDataStock
 from bt_api_iifl.live_route_driver import IiflLiveRouteDriver, create_iifl_live_route_driver
 from bt_api_iifl.manifest import build_manifest
-from tests.conftest import DEMO_INTERACTIVE_JWT, load_golden_json
+from tests.conftest import DEMO_INTERACTIVE_JWT, build_golden_mock_feed, load_golden_json
 
 
 @dataclass
@@ -316,3 +318,133 @@ def test_bhs03_oauth_tls_recursive_redaction_and_async_reactive_relogin() -> Non
             await feed.aclose()
 
     asyncio.run(_run_async_refresh())
+
+
+def test_bhs04_zero_price_amend_guard_bounded_uniq_lru_and_cancel_validation() -> None:
+    recorded: list[httpx.Request] = []
+    feed = build_golden_mock_feed(recorded_requests=recorded)
+    try:
+        # Direct modify_order rejects zero limitPrice on LIMIT
+        with pytest.raises(ContractError):
+            feed.modify_order(1200043151, modified_order_quantity=10, modified_limit_price=0)
+        # disclosedQuantity > orderQuantity rejected
+        with pytest.raises(ContractError):
+            feed.place_order(
+                symbol="NSECM:RELIANCE-EQ",
+                side="BUY",
+                qty=10,
+                limit_price=1280,
+                disclosed_qty=20,
+            )
+        # squareoff_position rejects boolean / non-positive qty
+        with pytest.raises(ContractError):
+            feed.squareoff_position(symbol="NSECM:RELIANCE-EQ", squareoff_qty_value=0)
+
+        writer = IiflDirectWriteProvider(feed, route="IIFL___STK", max_tracked_orders=16)
+
+        # 1. Untracked LIMIT amend without new_price when remote lookup has no price -> REJECT
+        nid_am = writer.reserve_native_identity(account_id="IIFL0001", client_order_id="am-zero")
+        grant_am = WriteAdmissionGrant(
+            intent_id="bhs04-am-zero",
+            route="IIFL___STK",
+            session_generation=writer.current_session_generation(),
+            native_identity=nid_am,
+        )
+        am_out = writer.send_single_write(
+            grant_am,
+            "amend_order",
+            AmendOrderRequest(
+                symbol="NSECM:RELIANCE-EQ",
+                order_id="9999999999",
+                new_quantity=Decimal("10"),
+                quantity_unit="shares",
+            ),
+        )
+        assert am_out.status == WriteStatus.DEFINITE_REJECT
+        assert not any(r.method == "PUT" and r.url.path == "/interactive/orders" for r in recorded)
+
+        # 2. Untracked cancel with empty symbol rejects instead of inventing NSECM:RELIANCE-EQ
+        nid_can = writer.reserve_native_identity(account_id="IIFL0001", client_order_id="can-empty")
+        grant_can = WriteAdmissionGrant(
+            intent_id="bhs04-can-empty",
+            route="IIFL___STK",
+            session_generation=writer.current_session_generation(),
+            native_identity=nid_can,
+        )
+        can_out = writer.send_single_write(
+            grant_can,
+            "cancel_order",
+            CancelOrderRequest(symbol="", order_id="9999999999"),
+        )
+        assert can_out.status == WriteStatus.DEFINITE_REJECT
+
+        # 3. Bounded LRU eviction cleans _order_id_by_uniq across 25 distinct AppOrderIDs
+        seq_oid = 1200043000
+
+        def _distinct_place_handler(req: httpx.Request) -> httpx.Response | None:
+            nonlocal seq_oid
+            if req.url.path == "/interactive/orders" and req.method == "POST":
+                seq_oid += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "type": "success",
+                        "code": "s-order-0001",
+                        "result": {"AppOrderID": seq_oid},
+                    },
+                )
+            return None
+
+        lru_feed = IiflRequestDataStock(
+            environment="live",
+            access_token=DEMO_INTERACTIVE_JWT,
+            rate_limiter=None,
+            transport=httpx.MockTransport(
+                lambda req: (
+                    _distinct_place_handler(req)
+                    or httpx.Response(200, json={"type": "success", "result": []})
+                )
+            ),
+        )
+        lru_feed.http_engine.rate_limiter = None
+        try:
+            lru_writer = IiflDirectWriteProvider(
+                lru_feed, route="IIFL___STK", max_tracked_orders=16
+            )
+            for idx in range(25):
+                coid_i = f"coid_lru_{idx:02d}"
+                nid_i = lru_writer.reserve_native_identity(
+                    account_id="IIFL0001", client_order_id=coid_i
+                )
+                grant_i = WriteAdmissionGrant(
+                    intent_id=f"bhs04-lru-{idx}",
+                    route="IIFL___STK",
+                    session_generation=lru_writer.current_session_generation(),
+                    native_identity=nid_i,
+                )
+                out_i = lru_writer.send_single_write(
+                    grant_i,
+                    "place_order",
+                    OrderRequest(
+                        symbol="NSECM:RELIANCE-EQ",
+                        side=OrderSide.BUY,
+                        order_type=OrderType.LIMIT,
+                        quantity=Decimal("1"),
+                        quantity_unit="shares",
+                        price=Decimal("1280.00"),
+                        client_order_id=coid_i,
+                    ),
+                )
+                assert out_i.status == WriteStatus.SENT
+            assert len(lru_writer._coid_by_order_id) == 16
+            assert len(lru_writer._order_id_by_uniq) == 16
+            assert len(lru_writer._uniq_by_order_id) == 16
+            assert lru_writer.lookup_venue_order_id("coid_lru_00", account_id="IIFL0001") is None
+            assert (
+                lru_writer.lookup_venue_order_id("coid_lru_24", account_id="IIFL0001")
+                == "1200043025"
+            )
+        finally:
+            lru_feed.disconnect()
+    finally:
+        feed.disconnect()

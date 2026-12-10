@@ -105,6 +105,15 @@ def _as_extra_dict(extra_data: Any) -> dict[str, Any]:
     return dict(extra_data) if isinstance(extra_data, Mapping) else {}
 
 
+def _wire_price(dec: Decimal) -> int | float:
+    if dec <= Decimal("0"):
+        return 0
+    norm = dec.normalize()
+    if norm == norm.to_integral_value():
+        return int(norm)
+    return float(str(norm))
+
+
 def _normalize_ticker_list(
     input_data: Any,
     extra_data: dict[str, Any],
@@ -507,14 +516,29 @@ class IiflRequestDataStock(IiflRequestData):
         client_id: str | None = None,
     ) -> RequestData:
         """Call official `PUT /interactive/portfolio/squareoff`."""
+        if (
+            isinstance(squareoff_qty_value, bool)
+            or not isinstance(squareoff_qty_value, int)
+            or squareoff_qty_value <= 0
+        ):
+            raise ContractError("[IIFL] squareoff_qty_value must be a positive integer")
+        prod = str(product_type or "").strip().upper()
+        if prod not in VALID_IIFL_PRODUCT_TYPES:
+            raise ContractError(f"[IIFL] Invalid productType {product_type!r} for squareoff")
+        mode_str = str(squareoff_mode or "").strip()
+        if mode_str not in VALID_IIFL_DAY_OR_NET:
+            raise ContractError(f"[IIFL] Invalid squareoffMode {squareoff_mode!r}")
+        qtype_str = str(squareoff_qty_type or "").strip()
+        if qtype_str not in {"ExactQty", "Percentage"}:
+            raise ContractError(f"[IIFL] Invalid positionSquareOffQuantityType {qtype_str!r}")
         resolved = resolve_xts_instrument(symbol, explicit_instrument_id=exchange_instrument_id)
         body: dict[str, Any] = {
             "exchangeSegment": resolved.exchange_segment,
             "exchangeInstrumentID": resolved.exchange_instrument_id,
-            "productType": str(product_type).strip().upper(),
-            "squareoffMode": squareoff_mode,
-            "positionSquareOffQuantityType": squareoff_qty_type,
-            "squareOffQtyValue": int(squareoff_qty_value),
+            "productType": prod,
+            "squareoffMode": mode_str,
+            "positionSquareOffQuantityType": qtype_str,
+            "squareOffQtyValue": squareoff_qty_value,
             "blockOrderSending": bool(block_order_sending),
             "cancelOrders": bool(cancel_orders),
             **self._dealer_client_params(client_id),
@@ -815,6 +839,8 @@ class IiflRequestDataStock(IiflRequestData):
         xts_message_code: int = 1502,
     ) -> RequestData:
         """Call official `PUT /apimarketdata/instruments/subscription`."""
+        if xts_message_code not in VALID_XTS_MESSAGE_CODES:
+            raise ContractError(f"[IIFL] Invalid xtsMessageCode {xts_message_code!r}")
         instruments = [
             {
                 "exchangeSegment": (r := resolve_xts_instrument(s)).exchange_segment_id,
@@ -899,6 +925,16 @@ class IiflRequestDataStock(IiflRequestData):
                 f"[IIFL] Unsupported timeInForce {time_in_force!r}; expected 'DAY' or 'IOC'"
             )
 
+        if (
+            isinstance(disclosed_qty, bool)
+            or not isinstance(disclosed_qty, int)
+            or disclosed_qty < 0
+            or disclosed_qty > qty
+        ):
+            raise ContractError(
+                "[IIFL] disclosedQuantity must satisfy 0 <= disclosedQuantity <= orderQuantity"
+            )
+
         lim_dec = to_decimal(limit_price, "0")
         stp_dec = to_decimal(stop_price, "0")
         if xts_otype in {"LIMIT", "STOPLIMIT"} and lim_dec <= Decimal("0"):
@@ -921,10 +957,10 @@ class IiflRequestDataStock(IiflRequestData):
             "orderType": xts_otype,
             "orderSide": side_norm,
             "timeInForce": tif,
-            "disclosedQuantity": max(0, int(disclosed_qty)),
+            "disclosedQuantity": disclosed_qty,
             "orderQuantity": qty,
-            "limitPrice": float(lim_dec) if lim_dec > Decimal("0") else 0,
-            "stopPrice": float(stp_dec) if stp_dec > Decimal("0") else 0,
+            "limitPrice": _wire_price(lim_dec),
+            "stopPrice": _wire_price(stp_dec),
             "orderUniqueIdentifier": uniq_id,
             **self._dealer_client_params(client_id),
         }
@@ -1118,8 +1154,30 @@ class IiflRequestDataStock(IiflRequestData):
                 f"[IIFL] Unsupported modifiedTimeInForce {modified_time_in_force!r}"
             )
 
+        if (
+            isinstance(modified_disclosed_quantity, bool)
+            or not isinstance(modified_disclosed_quantity, int)
+            or modified_disclosed_quantity < 0
+            or modified_disclosed_quantity > modified_order_quantity
+        ):
+            raise ContractError(
+                "[IIFL] modifiedDisclosedQuantity must satisfy 0 <= val <= modifiedOrderQuantity"
+            )
+
         lim_dec = to_decimal(modified_limit_price, "0")
         stp_dec = to_decimal(modified_stop_price, "0")
+        if xts_otype in {"LIMIT", "STOPLIMIT"} and lim_dec <= Decimal("0"):
+            raise ContractError(f"[IIFL] {xts_otype} modify_order requires modifiedLimitPrice > 0")
+        if xts_otype in {"STOPMARKET", "STOPLIMIT"} and stp_dec <= Decimal("0"):
+            raise ContractError(f"[IIFL] {xts_otype} modify_order requires modifiedStopPrice > 0")
+        if xts_otype == "MARKET":
+            lim_dec = Decimal("0")
+            stp_dec = Decimal("0")
+        elif xts_otype == "LIMIT":
+            stp_dec = Decimal("0")
+        elif xts_otype == "STOPMARKET":
+            lim_dec = Decimal("0")
+
         app_oid_wire: int | str = int(oid_str) if oid_str.isdigit() else oid_str
 
         body: dict[str, Any] = {
@@ -1127,9 +1185,9 @@ class IiflRequestDataStock(IiflRequestData):
             "modifiedProductType": prod,
             "modifiedOrderType": xts_otype,
             "modifiedOrderQuantity": modified_order_quantity,
-            "modifiedDisclosedQuantity": max(0, int(modified_disclosed_quantity)),
-            "modifiedLimitPrice": float(lim_dec) if lim_dec > Decimal("0") else 0,
-            "modifiedStopPrice": float(stp_dec) if stp_dec > Decimal("0") else 0,
+            "modifiedDisclosedQuantity": modified_disclosed_quantity,
+            "modifiedLimitPrice": _wire_price(lim_dec),
+            "modifiedStopPrice": _wire_price(stp_dec),
             "modifiedTimeInForce": tif,
             "orderUniqueIdentifier": derive_xts_order_unique_id(order_unique_identifier),
             **self._dealer_client_params(client_id),
@@ -1228,15 +1286,25 @@ class IiflRequestDataStock(IiflRequestData):
 
     def place_bracket_order(self, payload: Mapping[str, Any]) -> RequestData:
         """Call official `POST /interactive/orders/bracket`."""
+        if not isinstance(payload, Mapping) or not payload:
+            raise ContractError("[IIFL] place_bracket_order requires a non-empty Mapping payload")
         return self.request("place_bracket_order", body=dict(payload), operation_kind="write")
 
     def modify_bracket_order(self, payload: Mapping[str, Any]) -> RequestData:
         """Call official `PUT /interactive/orders/bracket`."""
+        if not isinstance(payload, Mapping) or not payload:
+            raise ContractError("[IIFL] modify_bracket_order requires a non-empty Mapping payload")
         return self.request("modify_bracket_order", body=dict(payload), operation_kind="write")
 
     def cancel_bracket_order(self, app_order_id: str | int) -> RequestData:
         """Call official `DELETE /interactive/orders/bracket?boEntryOrderId=...`."""
-        oid_str = validate_no_control_chars(str(app_order_id).strip(), field_name="boEntryOrderId")
+        if isinstance(app_order_id, bool):
+            raise ContractError("[IIFL] boEntryOrderId must not be a boolean")
+        oid_str = validate_no_control_chars(
+            str(app_order_id or "").strip(), field_name="boEntryOrderId"
+        )
+        if not oid_str:
+            raise ContractError("[IIFL] cancel_bracket_order requires non-empty app_order_id")
         return self.request(
             "cancel_bracket_order",
             params={"boEntryOrderId": oid_str},
@@ -1245,11 +1313,19 @@ class IiflRequestDataStock(IiflRequestData):
 
     def place_cover_order(self, payload: Mapping[str, Any]) -> RequestData:
         """Call official `POST /interactive/orders/cover`."""
+        if not isinstance(payload, Mapping) or not payload:
+            raise ContractError("[IIFL] place_cover_order requires a non-empty Mapping payload")
         return self.request("place_cover_order", body=dict(payload), operation_kind="write")
 
     def exit_cover_order(self, app_order_id: str | int) -> RequestData:
         """Call official `PUT /interactive/orders/cover` (`{"appOrderID": ...}`)."""
-        oid_str = validate_no_control_chars(str(app_order_id).strip(), field_name="appOrderID")
+        if isinstance(app_order_id, bool):
+            raise ContractError("[IIFL] appOrderID must not be a boolean")
+        oid_str = validate_no_control_chars(
+            str(app_order_id or "").strip(), field_name="appOrderID"
+        )
+        if not oid_str:
+            raise ContractError("[IIFL] exit_cover_order requires non-empty app_order_id")
         oid_wire: int | str = int(oid_str) if oid_str.isdigit() else oid_str
         return self.request(
             "exit_cover_order",
