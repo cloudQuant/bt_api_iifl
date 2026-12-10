@@ -52,8 +52,9 @@ __all__ = [
 class IiflAccountSessionAdapter(AccountSessionPort):
     """Authenticated IIFL Interactive XTS session port with daily 06:00 AM IST check & re-login."""
 
-    def __init__(self, feed: IiflRequestDataStock) -> None:
+    def __init__(self, feed: IiflRequestDataStock, *, account_id: str | None = None) -> None:
         self._feed = feed
+        self._account_id = account_id.strip() if account_id and account_id.strip() else None
         self._manual_offset = 0
         self._verified_generation: int | None = None
 
@@ -69,8 +70,13 @@ class IiflAccountSessionAdapter(AccountSessionPort):
         if self._feed.is_closed or not self._feed.ensure_valid_session(api_domain="interactive"):
             self._verified_generation = None
             return False
+        dealer_cid = (
+            self._account_id
+            if (not self._feed.is_investor_client and self._account_id)
+            else None
+        )
         try:
-            resp = self._feed.get_profile()
+            resp = self._feed.get_profile(client_id=dealer_cid)
             raw = resp.get_input_data()
             res = unwrap_xts_result(raw)
             ok = (
@@ -128,11 +134,22 @@ class IiflExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
     ) -> None:
         self._feed = feed
         self._account_id = account_id
-        self._expected_client_code = (
+        self._explicit_expected_client_code = (
             expected_client_code.strip().upper()
             if expected_client_code and expected_client_code.strip()
-            else (feed.client_code.upper() if feed.client_code else None)
+            else None
         )
+
+    def _resolve_expected_client_code(self, expected_account_id: str) -> str | None:
+        if self._explicit_expected_client_code is not None:
+            return self._explicit_expected_client_code
+        feed_cid = self._feed.client_code.strip().upper()
+        if feed_cid:
+            return feed_cid
+        acct_clean = expected_account_id.strip()
+        if acct_clean and acct_clean.lower() != "iifl-default":
+            return acct_clean.upper()
+        return None
 
     def verify_account_identity(self, expected_account_id: str, expected_environment: str) -> bool:
         if self._feed.is_closed or expected_account_id != self._account_id:
@@ -146,8 +163,14 @@ class IiflExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
             return False
         if not self._feed.ensure_valid_session(api_domain="interactive"):
             return False
+        expected_cid = self._resolve_expected_client_code(expected_account_id)
+        dealer_cid = (
+            expected_cid
+            if (not self._feed.is_investor_client and expected_cid is not None)
+            else None
+        )
         try:
-            resp = self._feed.get_profile()
+            resp = self._feed.get_profile(client_id=dealer_cid)
             raw = resp.get_input_data()
             if not is_iifl_payload_success(raw):
                 return False
@@ -161,7 +184,7 @@ class IiflExecutionIdentityAssuranceAdapter(ExecutionIdentityAssurancePort):
             )
             if not remote_cid:
                 return False
-            return self._expected_client_code is None or remote_cid == self._expected_client_code
+            return expected_cid is None or remote_cid == expected_cid
         except Exception:
             return False
 
@@ -182,9 +205,18 @@ class IiflOrderPositionEvidenceAdapter(OrderPositionEvidencePort):
             return False
         if not self._feed.ensure_valid_session(api_domain="interactive"):
             return False
+        dealer_cid = (
+            account_id.strip()
+            if (
+                not self._feed.is_investor_client
+                and account_id.strip()
+                and account_id.strip().lower() != "iifl-default"
+            )
+            else None
+        )
         try:
-            ord_raw = self._feed.get_order_book().get_input_data()
-            pos_raw = self._feed.get_positions().get_input_data()
+            ord_raw = self._feed.get_order_book(client_id=dealer_cid).get_input_data()
+            pos_raw = self._feed.get_positions(client_id=dealer_cid).get_input_data()
             if not (is_iifl_payload_success(ord_raw) and is_iifl_payload_success(pos_raw)):
                 return False
             ord_rows = unwrap_xts_result(ord_raw)
@@ -211,8 +243,10 @@ def create_iifl_stream_port(
 
 def create_iifl_account_session_port(
     feed: IiflRequestDataStock,
+    *,
+    account_id: str | None = None,
 ) -> IiflAccountSessionAdapter:
-    return IiflAccountSessionAdapter(feed)
+    return IiflAccountSessionAdapter(feed, account_id=account_id)
 
 
 def create_iifl_market_session_port(

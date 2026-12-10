@@ -68,8 +68,11 @@ from bt_api_iifl.containers import (
     IiflTickerData,
     extract_iifl_position_rows,
     extract_xts_balance_metrics,
+    first_positive_decimal,
+    has_explicit_xts_balance_mtm,
     resolve_row_canonical_symbol,
     unwrap_xts_result,
+    validate_ohlcv_envelope,
 )
 from bt_api_iifl.direct_write_provider import (
     IiflDirectWriteProvider,
@@ -151,17 +154,24 @@ def fetch_iifl_history_bars(
         if len(row) < 6:
             continue
         open_utc = parse_iifl_timestamp_utc(row[0])
+        o_dec = to_decimal(row[1], "0")
+        h_dec = to_decimal(row[2], "0")
+        l_dec = to_decimal(row[3], "0")
+        c_dec = to_decimal(row[4], "0")
+        v_dec = to_decimal(row[5], "0")
+        if not validate_ohlcv_envelope(o_dec, h_dec, l_dec, c_dec, v_dec):
+            raise SnapshotUnavailableError(route, f"bars_corrupt_ohlc:{canon}")
         out.append(
             BarSnapshot(
                 route=route,
                 symbol=canon,
                 timeframe=timeframe,
                 open_time_utc=open_utc,
-                open=to_decimal(row[1], "0"),
-                high=to_decimal(row[2], "0"),
-                low=to_decimal(row[3], "0"),
-                close=to_decimal(row[4], "0"),
-                volume=to_decimal(row[5], "0"),
+                open=o_dec,
+                high=h_dec,
+                low=l_dec,
+                close=c_dec,
+                volume=v_dec,
                 is_closed=True,
             )
         )
@@ -807,6 +817,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
             )
             payload = self._unwrap_remote_payload(resp, reason="balances_unavailable")
             metrics = extract_xts_balance_metrics(payload)
+            explicit_mtm = has_explicit_xts_balance_mtm(payload)
             return (
                 BalanceSnapshot(
                     route=self.descriptor.route_key,
@@ -824,6 +835,7 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
                         "collateral": str(metrics["collateral"]),
                         "realized_pnl": str(metrics["realized_pnl"]),
                         "unrealized_pnl": str(metrics["unrealized_pnl"]),
+                        "has_explicit_unrealized_pnl": explicit_mtm,
                     },
                 ),
             )
@@ -855,7 +867,8 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
         balances = self.fetch_balances(account_id)
         inr = balances[0]
         unrl = to_decimal(inr.venue_extensions.get("unrealized_pnl", "0"), "0")
-        if self.is_remote_backend and unrl == Decimal("0"):
+        has_explicit_unrl = bool(inr.venue_extensions.get("has_explicit_unrealized_pnl", False))
+        if self.is_remote_backend and not has_explicit_unrl and unrl == Decimal("0"):
             with contextlib.suppress(Exception):
                 positions = self.fetch_positions(account_id)
                 unrl = sum((p.unrealized_pnl or Decimal("0") for p in positions), Decimal("0"))
@@ -910,12 +923,13 @@ class IiflLiveRouteDriver(IiflPaperExecutionMixin):
                 if net_qty == Decimal("0"):
                     continue
                 side = "SHORT" if net_qty < Decimal("0") else "LONG"
-                avg_raw = (
-                    (row.get("BuyAveragePrice") if side == "LONG" else row.get("SellAveragePrice"))
-                    or row.get("NetAveragePrice")
-                    or row.get("BEP")
+                avg_px = first_positive_decimal(
+                    row,
+                    "BuyAveragePrice" if side == "LONG" else "SellAveragePrice",
+                    "NetAveragePrice",
+                    "BEP",
+                    "AveragePrice",
                 )
-                avg_px = to_decimal(avg_raw, "0")
                 ltp_dec = to_decimal(row.get("LastTradedPrice", row.get("LTP")), "0")
                 unrl_raw = (
                     row.get("UnrealizedMTM")

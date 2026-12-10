@@ -21,13 +21,16 @@ __all__ = [
     "decode_iifl_json",
     "extract_xts_balance_metrics",
     "extract_xts_quote_object",
+    "first_positive_decimal",
     "first_present",
+    "has_explicit_xts_balance_mtm",
     "opt_decimal_float",
     "parse_epoch_seconds",
     "positive_inst_id",
     "resolve_row_canonical_symbol",
     "snapshot_payload",
     "unwrap_xts_result",
+    "validate_ohlcv_envelope",
 ]
 
 
@@ -52,6 +55,39 @@ def first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
             continue
         return val
     return None
+
+
+def first_positive_decimal(mapping: Mapping[str, Any], *keys: str) -> Decimal:
+    """Return the first strictly positive `Decimal` (`> 0`) among `keys`, skipping `'0.00'`."""
+    for key in keys:
+        if key not in mapping:
+            continue
+        val = mapping[key]
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, str) and not val.strip():
+            continue
+        dec = to_decimal(val, "0")
+        if dec > Decimal("0"):
+            return dec
+    return Decimal("0")
+
+
+def validate_ohlcv_envelope(
+    open_px: Decimal | float | None,
+    high_px: Decimal | float | None,
+    low_px: Decimal | float | None,
+    close_px: Decimal | float | None,
+    volume: Decimal | float | None,
+) -> bool:
+    """Return True iff OHLCV values form a valid positive price envelope with non-negative vol."""
+    if open_px is None or high_px is None or low_px is None or close_px is None:
+        return False
+    if open_px <= 0 or high_px <= 0 or low_px <= 0 or close_px <= 0:
+        return False
+    if high_px < max(open_px, close_px, low_px) or low_px > min(open_px, close_px, high_px):
+        return False
+    return not (volume is not None and volume < 0)
 
 
 def positive_inst_id(raw: Any) -> int | None:
@@ -366,3 +402,43 @@ def extract_xts_balance_metrics(raw: Any) -> dict[str, Decimal]:
         "realized_pnl": realized,
         "unrealized_pnl": unrealized,
     }
+
+
+def has_explicit_xts_balance_mtm(raw: Any) -> bool:
+    """Return True if XTS `/user/balance` explicitly provided an unrealized MTM field."""
+    res = unwrap_xts_result(raw)
+    rms_list: list[Mapping[str, Any]] = []
+    if isinstance(res, Mapping):
+        bl = first_present(res, "BalanceList", "balanceList")
+        if isinstance(bl, Mapping):
+            rms_list.append(bl)
+        elif isinstance(bl, list | tuple):
+            rms_list.extend(r for r in bl if isinstance(r, Mapping))
+        elif "RMSSubLimits" in res or "rmsSubLimits" in res or "limitObject" in res:
+            rms_list.append(res)
+        else:
+            return first_present(res, "unrealizedMTM", "unrealized_pnl", "mtm") is not None
+    elif isinstance(res, list | tuple):
+        rms_list.extend(r for r in res if isinstance(r, Mapping))
+
+    if not rms_list:
+        return False
+    chosen_entry: Mapping[str, Any] = {}
+    for entry in rms_list:
+        hdr = str(entry.get("limitHeader") or "").strip().upper()
+        if hdr.startswith("ALL"):
+            chosen_entry = entry
+            break
+    if not chosen_entry:
+        chosen_entry = rms_list[0]
+    raw_lim = chosen_entry.get("limitObject")
+    lim_obj: Mapping[str, Any] = raw_lim if isinstance(raw_lim, Mapping) else chosen_entry
+    raw_rms = lim_obj.get("RMSSubLimits")
+    raw_rms_low = lim_obj.get("rmsSubLimits")
+    if isinstance(raw_rms, Mapping):
+        rms_sub: Mapping[str, Any] = raw_rms
+    elif isinstance(raw_rms_low, Mapping):
+        rms_sub = raw_rms_low
+    else:
+        rms_sub = lim_obj
+    return first_present(rms_sub, "unrealizedMTM", "mtm") is not None

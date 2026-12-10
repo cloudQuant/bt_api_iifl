@@ -54,7 +54,9 @@ from bt_api_iifl.containers import (
     IiflOrderBookData,
     IiflTickerData,
     extract_xts_quote_object,
+    first_positive_decimal,
     resolve_row_canonical_symbol,
+    validate_ohlcv_envelope,
 )
 from bt_api_iifl.direct_write_provider import project_iifl_order_snapshot
 from bt_api_iifl.environment import (
@@ -136,7 +138,7 @@ def parse_xts_marketdata_event(
         low_px = to_decimal(frame.get("Low", frame.get("low")), "0")
         close_px = to_decimal(frame.get("Close", frame.get("close")), "0")
         vol = to_decimal(frame.get("BarVolume", frame.get("volume")), "0")
-        if close_px <= Decimal("0"):
+        if not validate_ohlcv_envelope(open_px, high_px, low_px, close_px, vol):
             return None
         bar_utc = parse_iifl_timestamp_utc(frame.get("BarTime") or frame.get("ExchangeTimeStamp"))
         return BarSnapshot(
@@ -671,12 +673,13 @@ class IiflSocketIoStreamAdapter(MarketStreamPort):
             pos_side = "SHORT"
         else:
             pos_side = "LONG"
-        avg_raw = (
-            (row.get("BuyAveragePrice") if pos_side == "LONG" else row.get("SellAveragePrice"))
-            or row.get("NetAveragePrice")
-            or row.get("BEP")
+        avg_px = first_positive_decimal(
+            row,
+            "BuyAveragePrice" if pos_side == "LONG" else "SellAveragePrice",
+            "NetAveragePrice",
+            "BEP",
+            "AveragePrice",
         )
-        avg_px = to_decimal(avg_raw, "0")
         ltp = to_decimal(row.get("LastTradedPrice", row.get("LTP")), "0")
         unrl_raw = (
             row.get("UnrealizedMTM") if row.get("UnrealizedMTM") is not None else row.get("MTM")

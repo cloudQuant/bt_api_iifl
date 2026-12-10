@@ -5,8 +5,11 @@ from __future__ import annotations
 from bt_api_iifl.containers._helpers import (
     extract_xts_balance_metrics,
     extract_xts_quote_object,
+    first_positive_decimal,
+    has_explicit_xts_balance_mtm,
     resolve_row_canonical_symbol,
     unwrap_xts_result,
+    validate_ohlcv_envelope,
 )
 from bt_api_iifl.containers.accounts import IiflAccountData, IiflBalanceData
 from bt_api_iifl.containers.bars import IiflBarData, extract_iifl_candle_row
@@ -37,8 +40,11 @@ __all__ = [
     "extract_iifl_trade_row",
     "extract_xts_balance_metrics",
     "extract_xts_quote_object",
+    "first_positive_decimal",
+    "has_explicit_xts_balance_mtm",
     "map_iifl_container_order_status",
     "parse_xts_depth_side",
     "resolve_row_canonical_symbol",
     "unwrap_xts_result",
+    "validate_ohlcv_envelope",
 ]

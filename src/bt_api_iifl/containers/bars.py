@@ -21,6 +21,7 @@ from bt_api_iifl.containers._helpers import (
     opt_decimal_float,
     parse_epoch_seconds,
     snapshot_payload,
+    validate_ohlcv_envelope,
 )
 from bt_api_iifl.normalization import parse_xts_ohlc_data_response
 
@@ -114,6 +115,19 @@ class IiflBarData(BarData):
             self.open_interest = opt_decimal_float(first_present(row, "OpenInterest", "oi"))
             if self.open_price is None and self.close_price is None:
                 raise MalformedPayloadError("[IIFL] OHLC candle mapping missing Open/Close prices")
+
+        if not validate_ohlcv_envelope(
+            self.open_price,
+            self.high_price,
+            self.low_price,
+            self.close_price,
+            self.volume,
+        ):
+            raise MalformedPayloadError(
+                "[IIFL] Corrupt OHLCV candle envelope: "
+                f"open={self.open_price}, high={self.high_price}, "
+                f"low={self.low_price}, close={self.close_price}, vol={self.volume}"
+            )
 
         self.bar_status = True
         self.all_data = {

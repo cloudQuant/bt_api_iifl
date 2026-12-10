@@ -766,5 +766,197 @@ def test_ocr05_decimal_exponent_bounds_and_same_second_natural_fill_cursor_monot
         asyncio.run(t_feed.aclose())
 
 
+def test_ocr06_carryforward_position_avg_ohlc_envelope_flat_mtm_and_typed_ports_dealer() -> None:
+    from dataclasses import dataclass
+
+    from bt_api_base.contracts.errors import MalformedPayloadError, SnapshotUnavailableError
+
+    from bt_api_iifl.containers import IiflBarData, IiflPositionData
+    from bt_api_iifl.feeds.stock import IiflRequestDataStock
+    from bt_api_iifl.live_route_driver import IiflLiveRouteDriver, fetch_iifl_history_bars
+    from bt_api_iifl.manifest import build_manifest
+    from bt_api_iifl.typed_ports import (
+        IiflExecutionIdentityAssuranceAdapter,
+        IiflOrderPositionEvidenceAdapter,
+    )
+    from bt_api_iifl.ws_stream import IiflSocketIoStreamAdapter, parse_xts_marketdata_event
+    from tests.conftest import DEMO_INTERACTIVE_JWT, load_golden_json
+
+    # 1. Carry-forward NRML position with BuyAveragePrice="0.00" falls back to NetAveragePrice
+    carry_row = {
+        "ExchangeSegment": "NSEFO",
+        "ExchangeInstrumentID": 54120,
+        "TradingSymbol": "NIFTY26DECFUT",
+        "ProductType": "NRML",
+        "Quantity": "75",
+        "BuyAveragePrice": "0.00",
+        "SellAveragePrice": "0.00",
+        "NetAveragePrice": "24510.50",
+        "LastTradedPrice": "24580.00",
+        "UnrealizedMTM": "5212.50",
+    }
+    pos_container = IiflPositionData(carry_row, "NSEFO:NIFTY26DECFUT", "STK", True).init_data()
+    assert pos_container.avg_price == pytest.approx(24510.50)
+
+    stream = IiflSocketIoStreamAdapter("IIFL___STK", account_id="IIFL0001")
+    stream.start()
+    try:
+        envs = stream.ingest_interactive_event("position", carry_row)
+        assert len(envs) == 1
+        ws_pos = envs[0].payload
+        assert getattr(ws_pos, "avg_entry_price", None) == Decimal("24510.50")
+    finally:
+        stream.stop()
+
+    # 2. Corrupt OHLC envelopes (high < low / high < open) rejected across REST, container & 1505 WS
+    with pytest.raises(MalformedPayloadError):
+        IiflBarData(
+            "1733802300|1280.00|1270.00|1278.00|1275.00|1000|0|",
+            "NSECM:RELIANCE-EQ",
+        ).init_data()
+
+    assert (
+        parse_xts_marketdata_event(
+            "1505-json-full",
+            {
+                "ExchangeSegment": 1,
+                "ExchangeInstrumentID": 2885,
+                "BarTime": 1733802300,
+                "Open": 1280.0,
+                "High": 1275.0,
+                "Low": 1279.0,
+                "Close": 1278.0,
+                "BarVolume": 100,
+            },
+        )
+        is None
+    )
+
+    positions_hits = 0
+    recorded: list[httpx.Request] = []
+
+    def _router(req: httpx.Request) -> httpx.Response | None:
+        nonlocal positions_hits
+        if req.url.path == "/apimarketdata/instruments/ohlc":
+            return httpx.Response(
+                200,
+                json={
+                    "type": "success",
+                    "result": {"dataReponse": "1733802300|1280.0|1260.0|1275.0|1278.0|500|0|"},
+                },
+            )
+        if req.url.path == "/interactive/user/balance":
+            return httpx.Response(
+                200,
+                json={
+                    "type": "success",
+                    "result": {
+                        "BalanceList": [
+                            {
+                                "limitHeader": "ALL|ALL|ALL",
+                                "limitObject": {
+                                    "RMSSubLimits": {
+                                        "cashAvailable": "100000.00",
+                                        "collateral": "0.00",
+                                        "marginUtilized": "0.00",
+                                        "netMarginAvailable": "100000.00",
+                                        "unrealizedMTM": "0.00",
+                                        "realizedMTM": "0.00",
+                                    }
+                                },
+                            }
+                        ]
+                    },
+                },
+            )
+        if req.url.path == "/interactive/portfolio/positions":
+            positions_hits += 1
+            return httpx.Response(
+                200,
+                json={"type": "success", "result": {"positionList": [carry_row]}},
+            )
+        return None
+
+    @dataclass
+    class _LiveCfg:
+        route: str = "IIFL___STK"
+        account_id: str = "IIFL0001"
+        environment: str = "live"
+        write_enabled: bool = False
+
+    manifest = build_manifest()
+    feed = build_golden_mock_feed(
+        custom_handler=_router,
+        recorded_requests=recorded,
+        is_investor_client=False,
+    )
+    drv = IiflLiveRouteDriver(
+        manifest=manifest,
+        descriptor=manifest.routes["IIFL___STK"],
+        route_config=_LiveCfg(),
+        feed=feed,
+    )
+    try:
+        with pytest.raises(SnapshotUnavailableError):
+            fetch_iifl_history_bars(feed, "NSECM:RELIANCE-EQ", "1m", limit=5)
+
+        # 3. Flat balance with explicit unrealizedMTM="0.00" skips extra /positions round-trip
+        positions_hits = 0
+        summary = drv.get_account_summary("IIFL0001")
+        assert summary.equity == Decimal("100000.00")
+        assert positions_hits == 0
+
+        # fetch_positions preserves NetAveragePrice when BuyAveragePrice=="0.00"
+        pos_list = drv.fetch_positions("IIFL0001")
+        assert len(pos_list) == 1
+        assert pos_list[0].avg_entry_price == Decimal("24510.50")
+
+        # 4. typed_ports dealer clientID propagation & post-login identity mismatch rejection
+        recorded.clear()
+        ev_port = IiflOrderPositionEvidenceAdapter(feed, account_id="IIFL0001")
+        assert ev_port.has_authoritative_cut("IIFL0001") is True
+        assert any(
+            r.url.path == "/interactive/orders" and r.url.params.get("clientID") == "IIFL0001"
+            for r in recorded
+        )
+        assert any(
+            r.url.path == "/interactive/portfolio/positions"
+            and r.url.params.get("clientID") == "IIFL0001"
+            for r in recorded
+        )
+    finally:
+        drv.close()
+        asyncio.run(feed.aclose())
+
+    # Pre-login identity adapter constructed before login_interactive() still rejects wrong ClientId
+    int_login = load_golden_json("interactive_login.json")
+
+    def _mismatch_profile_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/interactive/user/session":
+            return httpx.Response(200, json=int_login)
+        if req.url.path == "/interactive/user/profile":
+            return httpx.Response(
+                200,
+                json={"type": "success", "result": {"ClientId": "OTHER9999"}},
+            )
+        return httpx.Response(404, json={"type": "error", "code": "e-request-0001"})
+
+    prelogin_feed = IiflRequestDataStock(
+        environment="live",
+        api_key="demo_int_key",
+        api_secret="demo_int_secret",
+        is_investor_client=False,
+        transport=httpx.MockTransport(_mismatch_profile_handler),
+    )
+    try:
+        assert prelogin_feed.client_code == ""
+        id_port = IiflExecutionIdentityAssuranceAdapter(prelogin_feed, account_id="IIFL0001")
+        assert id_port.verify_account_identity("IIFL0001", "live") is False
+        assert DEMO_INTERACTIVE_JWT
+    finally:
+        asyncio.run(prelogin_feed.aclose())
+
+
+
 
 

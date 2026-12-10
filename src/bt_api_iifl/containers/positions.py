@@ -12,6 +12,7 @@ from bt_api_base.containers.positions.position import PositionData
 
 from bt_api_iifl.containers._helpers import (
     decode_iifl_json,
+    first_positive_decimal,
     first_present,
     opt_decimal_float,
     resolve_row_canonical_symbol,
@@ -120,28 +121,41 @@ class IiflPositionData(PositionData):
 
         if net_qty > Decimal("0"):
             self.position_side = "LONG"
-            avg_cand = first_present(
+            avg_dec = first_positive_decimal(
                 row,
                 "BuyAveragePrice",
                 "NetAveragePrice",
                 "BEP",
                 "AveragePrice",
             )
+            self.avg_price = (
+                float(avg_dec)
+                if avg_dec > Decimal("0")
+                else opt_decimal_float(
+                    first_present(row, "BuyAveragePrice", "NetAveragePrice", "BEP", "AveragePrice")
+                )
+            )
         elif net_qty < Decimal("0"):
             self.position_side = "SHORT"
-            avg_cand = first_present(
+            avg_dec = first_positive_decimal(
                 row,
                 "SellAveragePrice",
                 "NetAveragePrice",
                 "BEP",
                 "AveragePrice",
             )
+            self.avg_price = (
+                float(avg_dec)
+                if avg_dec > Decimal("0")
+                else opt_decimal_float(
+                    first_present(row, "SellAveragePrice", "NetAveragePrice", "BEP", "AveragePrice")
+                )
+            )
         else:
             self.position_side = "NET"
-            avg_cand = 0.0
+            self.avg_price = 0.0
 
         self.position_volume = float(abs(net_qty))
-        self.avg_price = opt_decimal_float(avg_cand)
         self.mark_price = opt_decimal_float(first_present(row, "LastTradedPrice", "LTP"))
         self.margin_type = (
             str(first_present(row, "ProductType", "productType") or "").strip().upper() or None
